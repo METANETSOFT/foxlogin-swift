@@ -10,7 +10,10 @@ import FoundationNetworking
 /// ```swift
 /// let fox = try FoxLoginClient(publishableKey: "pk_live_eu_...")
 /// try await fox.signUp(email: email, password: password, country: "TR")
-/// try await fox.verifySignUp(email: email, code: code)
+/// switch try await fox.verifySignUp(email: email, code: code) {
+/// case .signedIn(let user): print("signed in as \(user.email)")
+/// case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: totpCode)
+/// }
 /// let token = try await fox.getToken() // send to your backend as Bearer
 /// ```
 ///
@@ -140,20 +143,77 @@ public actor FoxLoginClient {
         _ = try await send("/v1/client/sign_up", body: SignUpRequest(email: email, password: password, country: country, name: name))
     }
 
+    /// Posts to a sign-in-shaped endpoint and either stores the resulting session
+    /// (`.signedIn`) or, when the account has two-factor authentication on,
+    /// returns the MFA token without storing anything (`.mfaRequired`).
+    private func completeSignIn<Body: Encodable>(_ path: String, body: Body) async throws -> SignInResult {
+        let data = try await send(path, body: body)
+        let payload = try decoder.decode(SignInResponsePayload.self, from: data)
+        switch payload {
+        case .mfaRequired(let mfaToken):
+            return .mfaRequired(mfaToken: mfaToken)
+        case .session(let session):
+            try await save(user: session.user, tokens: session.tokenPair)
+            return .signedIn(session.user)
+        }
+    }
+
+    /// Confirms the verification code sent by `signUp`. Resolves to
+    /// `.signedIn` (the session is stored) or, when the account has
+    /// two-factor authentication on, `.mfaRequired` — finish with
+    /// `verifyMfa(mfaToken:code:)`.
     @discardableResult
-    public func verifySignUp(email: String, code: String) async throws -> FoxUser {
-        let data = try await send("/v1/client/sign_up/verify", body: VerifySignUpRequest(email: email, code: code))
+    public func verifySignUp(email: String, code: String) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/sign_up/verify", body: VerifySignUpRequest(email: email, code: code))
+    }
+
+    /// Authenticates a user. Resolves to `.signedIn` (the session is stored)
+    /// or, when the account has two-factor authentication on,
+    /// `.mfaRequired` — finish with `verifyMfa(mfaToken:code:)`.
+    @discardableResult
+    public func signIn(email: String, password: String) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/sign_in", body: SignInRequest(email: email, password: password))
+    }
+
+    /// Finishes a sign-in that returned `.mfaRequired`: a 6-digit TOTP code
+    /// or a recovery code. Stores the new session and returns the signed-in
+    /// user.
+    @discardableResult
+    public func verifyMfa(mfaToken: String, code: String) async throws -> FoxUser {
+        let data = try await send("/v1/client/sign_in/mfa", body: VerifyMfaRequest(mfaToken: mfaToken, code: code))
         let payload = try decoder.decode(SessionPayload.self, from: data)
         try await save(user: payload.user, tokens: payload.tokenPair)
         return payload.user
     }
 
+    /// Emails a one-time sign-in code. Always resolves, also when the
+    /// address has no account.
+    public func sendSignInCode(email: String) async throws {
+        _ = try await send("/v1/client/sign_in/email_code", body: EmailRequest(email: email))
+    }
+
+    /// Signs in with the code emailed by `sendSignInCode` (passwordless).
+    /// Resolves to `.signedIn` or `.mfaRequired`, like `signIn`.
     @discardableResult
-    public func signIn(email: String, password: String) async throws -> FoxUser {
-        let data = try await send("/v1/client/sign_in", body: SignInRequest(email: email, password: password))
-        let payload = try decoder.decode(SessionPayload.self, from: data)
-        try await save(user: payload.user, tokens: payload.tokenPair)
-        return payload.user
+    public func signInWithCode(email: String, code: String) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/sign_in/email_code/verify", body: SignInWithCodeRequest(email: email, code: code))
+    }
+
+    /// Emails a password reset code. Always resolves, also when the address
+    /// has no account.
+    public func startPasswordReset(email: String) async throws {
+        _ = try await send("/v1/client/password_reset", body: EmailRequest(email: email))
+    }
+
+    /// Sets a new password with the code emailed by `startPasswordReset`,
+    /// ends all other sessions and signs in. Resolves to `.signedIn` or
+    /// `.mfaRequired`, like `signIn`.
+    @discardableResult
+    public func confirmPasswordReset(email: String, code: String, password: String) async throws -> SignInResult {
+        try await completeSignIn(
+            "/v1/client/password_reset/confirm",
+            body: ConfirmPasswordResetRequest(email: email, code: code, password: password)
+        )
     }
 
     /// A valid access token, refreshed first when it expires within 60

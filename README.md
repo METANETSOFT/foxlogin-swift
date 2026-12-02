@@ -8,7 +8,7 @@ sign up, sign in, session refresh and an observable auth state, built on async/a
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.1.0")
+.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.3.0")
 ```
 
 Add `"FoxLogin"` to your target's dependencies.
@@ -24,9 +24,19 @@ let fox = try FoxLoginClient(publishableKey: "pk_live_eu_...")
 try await fox.signUp(email: "a@b.com", password: "secret12", country: "DE")
 // Always resolves (also when the address already has an account); check email for a code.
 
-let user = try await fox.verifySignUp(email: "a@b.com", code: "123456")
+switch try await fox.verifySignUp(email: "a@b.com", code: "123456") {
+case .signedIn(let user):
+    print("signed in as \(user.email)")
+case .mfaRequired(let mfaToken):
+    // ask the user for their authenticator app's 6-digit code, then:
+    let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
+    print("signed in as \(user.email) after MFA")
+}
 
-let signedInUser = try await fox.signIn(email: "a@b.com", password: "secret12")
+// `signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` all resolve to a
+// `SignInResult`: `.signedIn(user)` (the session is stored) or `.mfaRequired(mfaToken:)`
+// (nothing is stored — ask the user for their code and call `verifyMfa`).
+_ = try await fox.signIn(email: "a@b.com", password: "secret12")
 
 // Send this as `Authorization: Bearer <token>` to your backend. Refreshes
 // automatically when it has under 60s left; concurrent callers share one refresh.
@@ -48,6 +58,20 @@ await fox.signOut()
 
 `FoxLoginClient` is an `actor`: every call is isolated to it, so it's safe to share one
 instance across your app without extra locking.
+
+### Passwordless sign-in and password reset
+
+```swift
+try await fox.sendSignInCode(email: "a@b.com") // always resolves
+switch try await fox.signInWithCode(email: "a@b.com", code: "123456") {
+case .signedIn(let user): print("signed in as \(user.email)")
+case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
+}
+
+try await fox.startPasswordReset(email: "a@b.com") // always resolves
+_ = try await fox.confirmPasswordReset(email: "a@b.com", code: "654321", password: "new-password")
+// ends all other sessions
+```
 
 ### Session storage
 

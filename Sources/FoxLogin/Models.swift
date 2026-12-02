@@ -82,6 +82,18 @@ public enum AuthState: Sendable, Equatable {
     case signedOut
 }
 
+/// The result of a sign-in step (`signIn`, `verifySignUp`, `signInWithCode`,
+/// `confirmPasswordReset`): either the user is signed in, or the account has
+/// two-factor authentication on and a second factor is needed. Nothing is
+/// stored for `.mfaRequired`; finish with `verifyMfa(mfaToken:code:)`.
+public enum SignInResult: Sendable, Equatable {
+    /// The user is signed in; the session has been stored.
+    case signedIn(FoxUser)
+    /// The account has two-factor authentication on. Call
+    /// `verifyMfa(mfaToken:code:)` with this token and the user's code.
+    case mfaRequired(mfaToken: String)
+}
+
 /// A `TokenPair` plus the signed-in user, decoded straight from `sign_up/verify`,
 /// `sign_in` and `token` responses.
 struct SessionPayload: Decodable {
@@ -103,6 +115,27 @@ struct SessionPayload: Decodable {
 
     var tokenPair: TokenPair {
         TokenPair(sessionId: sessionId, accessToken: accessToken, refreshToken: refreshToken, tokenType: tokenType, expiresIn: expiresIn)
+    }
+}
+
+/// The raw wire shape of a sign-in response: either a `SessionPayload`, or
+/// `{"status":"mfa_required","mfa_token":...}`.
+enum SignInResponsePayload: Decodable {
+    case mfaRequired(mfaToken: String)
+    case session(SessionPayload)
+
+    private enum CodingKeys: String, CodingKey {
+        case status
+        case mfaToken = "mfa_token"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let status = try container.decodeIfPresent(String.self, forKey: .status), status == "mfa_required" {
+            self = .mfaRequired(mfaToken: try container.decode(String.self, forKey: .mfaToken))
+        } else {
+            self = .session(try SessionPayload(from: decoder))
+        }
     }
 }
 
@@ -148,6 +181,30 @@ struct RefreshRequest: Encodable {
 struct SignOutRequest: Encodable {
     let refreshToken: String
     enum CodingKeys: String, CodingKey { case refreshToken = "refresh_token" }
+}
+
+struct EmailRequest: Encodable {
+    let email: String
+}
+
+struct SignInWithCodeRequest: Encodable {
+    let email: String
+    let code: String
+}
+
+struct ConfirmPasswordResetRequest: Encodable {
+    let email: String
+    let code: String
+    let password: String
+}
+
+struct VerifyMfaRequest: Encodable {
+    let mfaToken: String
+    let code: String
+    enum CodingKeys: String, CodingKey {
+        case mfaToken = "mfa_token"
+        case code
+    }
 }
 
 // MARK: - Error envelope
