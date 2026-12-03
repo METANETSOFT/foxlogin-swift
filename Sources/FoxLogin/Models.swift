@@ -158,6 +158,18 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public let providers: Providers
     public let userFields: UserFields
     public let countryRestriction: CountryRestriction
+    /// Users live in their country's region: hosts per region and the
+    /// country → region map. `nil` on servers without regions.
+    public let regions: Regions?
+
+    /// Where users are stored: `hosts` maps a region (`EU`, `TR`) to its
+    /// host, `countries` maps a country code to its region, and every other
+    /// country goes to `default`.
+    public struct Regions: Codable, Sendable, Equatable {
+        public let hosts: [String: String]
+        public let countries: [String: String]
+        public let `default`: String
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -167,6 +179,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case providers
         case userFields = "user_fields"
         case countryRestriction = "country_restriction"
+        case regions
     }
 
     /// `off`, `optional` or `required` for a built-in or custom field;
@@ -180,8 +193,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
 /// The query of the page Google sign-in returned to, read by
 /// `parseGoogleRedirect(_:expectedState:)`.
 public enum GoogleRedirect: Sendable, Equatable {
-    /// `fox_code`: pass to `exchangeGoogleCode(_:)`.
-    case code(String, state: String?)
+    /// `fox_code`, and `fox_region` (the region that issued the code): pass
+    /// both to `exchangeGoogleCode(_:region:)`.
+    case code(String, state: String?, region: String?)
     /// `fox_status=country_required` with `fox_ticket`: ask the user's
     /// country, then call `completeGoogleSignUp(ticket:country:)`.
     case countryRequired(ticket: String, state: String?)
@@ -208,7 +222,8 @@ public func parseGoogleRedirect(_ url: URL, expectedState: String? = nil) throws
     }
     if let error = query["fox_error"] { return .error(error, state: state) }
     if query["fox_status"] == "country_required" { return .countryRequired(ticket: query["fox_ticket"] ?? "", state: state) }
-    return .code(query["fox_code"] ?? "", state: state)
+    let region = query["fox_region"].flatMap { $0.isEmpty ? nil : $0 }
+    return .code(query["fox_code"] ?? "", state: state, region: region)
 }
 
 /// A `TokenPair` plus the signed-in user, decoded straight from `sign_up/verify`,
@@ -258,17 +273,49 @@ enum SignInResponsePayload: Decodable {
 
 /// What is actually persisted in `SessionStorage`.
 struct StoredSession: Codable, Sendable {
+    /// Host of the user's region: refresh, sign-out and profile calls go there.
+    let host: String?
     let user: FoxUser
     let refreshToken: String
     let accessToken: String
     let expiresAtMillis: Int64
 
     enum CodingKeys: String, CodingKey {
+        case host
         case user
         case refreshToken = "refresh_token"
         case accessToken = "access_token"
         case expiresAtMillis = "expires_at"
     }
+}
+
+/// The fields `checkAvailability(field:value:)` can check. Email addresses
+/// are never checked this way, so nobody can find out which addresses have
+/// accounts.
+public enum AvailabilityField: String, Sendable, Equatable {
+    case username
+    case phone
+}
+
+/// The answer of `checkAvailability(field:value:)`: `value` is the
+/// normalised form (e.g. a phone number in E.164) and `available` tells
+/// whether it is still free in the application (all regions).
+public struct Availability: Codable, Sendable, Equatable {
+    public let field: String
+    public let value: String
+    public let available: Bool
+
+    public init(field: String, value: String, available: Bool) {
+        self.field = field
+        self.value = value
+        self.available = available
+    }
+}
+
+/// `POST /v1/client/locate`: the region (and its host) an address signs in at.
+struct LocateResponse: Decodable {
+    let region: String
+    let host: String
 }
 
 // MARK: - Request bodies
@@ -277,6 +324,16 @@ struct SignUpRequest: Encodable {
     let email: String
     let password: String
     let country: String
+    let name: String?
+    let profile: [String: JSONValue]?
+}
+
+struct CheckRequest: Encodable {
+    let field: String
+    let value: String
+}
+
+struct UpdateProfileRequest: Encodable {
     let name: String?
     let profile: [String: JSONValue]?
 }

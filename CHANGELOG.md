@@ -1,3 +1,23 @@
+## 0.6.0 — 2026-12-04
+
+This SDK skipped 0.5.0; its profile calls ship here.
+
+- Multi-region: users are stored in their country's region. `signUp` sends to the region of
+  `country` (and retries once at the region a `wrong_region` answer names); `signIn`, email
+  codes and password reset ask `/v1/client/locate` first; refresh, sign-out, 2FA and profile
+  calls go to the session's region; Google codes are exchanged at `fox_region`. New
+  `regionForCountry(_:)`, the `regionHosts` init parameter and `AppConfig.regions`.
+  `getAppConfig()` is cached (a failed fetch is not).
+- **Breaking:** `GoogleRedirect.code` carries the region: `.code(code, state:, region:)`; pass it
+  to `exchangeGoogleCode(_:region:)`.
+- `isValidEmail(_:)`, `isValidPhone(_:)`, `normalizePhone(_:)`, `isValidUsername(_:)`
+  (international phone numbers with the country code) and
+  `checkAvailability(field:value:)` for usernames and phone numbers. `signUp` rejects a
+  malformed email (`invalid_email`) or phone (`invalid_field`) before sending.
+- `getProfile()` and `updateProfile(name:profile:)`: the signed-in user reads and changes their
+  own details (only fields the application marks "user can edit"); the stored user is updated
+  and `changes()` fires.
+
 ## 0.4.0 — 2026-12-03
 
 - Google sign-in: `googleSignInURL(redirectURI:state:country:)`,

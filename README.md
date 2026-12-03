@@ -8,7 +8,7 @@ sign up, sign in, session refresh and an observable auth state, built on async/a
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.4.0")
+.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.6.0")
 ```
 
 Add `"FoxLogin"` to your target's dependencies.
@@ -63,6 +63,49 @@ await fox.signOut()
 `FoxLoginClient` is an `actor`: every call is isolated to it, so it's safe to share one
 instance across your app without extra locking.
 
+### Where users are stored
+
+You never pick a region. Each user is stored in the region of the country they choose at
+sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
+place: sign-up to the country's region, sign-in and codes to the region that has the address,
+session calls (refresh, sign-out, 2FA, profile) to the user's region, and the Google code to
+the region in the return URL (`fox_region`). Your code is the same for every user.
+
+```swift
+await fox.regionForCountry("TR") // "TR"
+await fox.regionForCountry("DE") // "EU"
+```
+
+For tests or self-hosting, `regionHosts` overrides the host of a region:
+`FoxLoginClient(publishableKey: key, regionHosts: ["EU": euURL, "TR": trURL])`.
+
+### Check input before sending
+
+```swift
+isValidEmail("ayse@anka.com.tr")      // true
+normalizePhone("+90 532 123 45 67")   // "+905321234567" (the country code is required)
+isValidPhone("0532 123 45 67")        // false
+isValidUsername("ece_k")              // true
+let result = try await fox.checkAvailability(field: .username, value: "ece")
+// result.available == true, result.value is the normalised value
+```
+
+`checkAvailability` works for usernames and phone numbers (unique in the application across
+all regions). Email addresses are never checked this way, so nobody can find out which
+addresses have accounts. `signUp` throws `invalid_email` or `invalid_field`
+(`details["field"] == "phone"`) for a malformed email or phone before sending anything.
+
+### Users edit their profile
+
+```swift
+let me = try await fox.getProfile()
+try await fox.updateProfile(name: "Ece", profile: ["username": "ece"]) // only "user can edit" fields
+```
+
+Both throw `signed_out` (401) when nobody is signed in. Errors name the field in
+`details["field"]`: `field_not_editable`, `missing_field`, `invalid_field` (400) and
+`field_taken` (409). The stored user is updated and `changes()` fires.
+
 ### Passwordless sign-in and password reset
 
 ```swift
@@ -89,8 +132,8 @@ let session = ASWebAuthenticationSession(url: startURL, callbackURLScheme: "myap
     guard let url else { return }
     Task {
         switch try parseGoogleRedirect(url, expectedState: state) {
-        case .code(let code, _)?:
-            try await fox.exchangeGoogleCode(code)                 // .signedIn or .mfaRequired
+        case .code(let code, _, let region)?:
+            try await fox.exchangeGoogleCode(code, region: region) // .signedIn or .mfaRequired
         case .countryRequired(let ticket, _)?:
             try await fox.completeGoogleSignUp(ticket: ticket, country: "TR") // ask the user
         case .error(let error, _)?:

@@ -160,7 +160,9 @@ final class FoxLoginClientTests: XCTestCase {
         XCTAssertEqual(token8, "at8")
 
         let calls = await transport.recorder.calls
-        XCTAssertEqual(calls.first?.path, "/v1/client/sign_in/email_code")
+        // Each address is located first (404 here: the single entry region is used).
+        XCTAssertEqual(calls.first?.path, "/v1/client/locate")
+        XCTAssertEqual(calls.first(where: { $0.path != "/v1/client/locate" })?.path, "/v1/client/sign_in/email_code")
     }
 
     func testMfaRequiredIsReturnedAndVerifyMfaFinishesTheSignIn() async throws {
@@ -216,9 +218,10 @@ final class FoxLoginClientTests: XCTestCase {
         XCTAssertThrowsError(try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=other")!, expectedState: "s1")) { error in
             XCTAssertEqual((error as? FoxLoginError)?.code, "invalid_state")
         }
-        let ok = try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=s1")!, expectedState: "s1")
-        guard case .code(let code, _)? = ok else { return XCTFail("expected .code") }
-        let result = try await fox.exchangeGoogleCode(code)
+        let ok = try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=s1&fox_region=tr")!, expectedState: "s1")
+        guard case .code(let code, _, let region)? = ok else { return XCTFail("expected .code") }
+        XCTAssertEqual(region, "tr")
+        let result = try await fox.exchangeGoogleCode(code, region: region)
         guard case .signedIn = result else { return XCTFail("expected signedIn") }
         let token7 = try await fox.getToken()
         XCTAssertEqual(token7, "at7")
@@ -232,8 +235,11 @@ final class FoxLoginClientTests: XCTestCase {
 
         let calls = await transport.recorder.calls
         XCTAssertEqual(calls[0].headers["x-fox-publishable-key"], "pk_live_eu_x")
-        XCTAssertEqual(calls[1].bodyJSON["ticket"] as? String, "fxc_1")
-        XCTAssertEqual(calls[1].bodyJSON["country"] as? String, "TR")
+        let exchange = calls.first(where: { $0.path == "/v1/client/oauth/token" })
+        XCTAssertEqual(exchange?.host, "tr.auth.foxlogin.app", "the code is exchanged at fox_region")
+        let complete = calls.first(where: { $0.path == "/v1/client/oauth/complete" })
+        XCTAssertEqual(complete?.bodyJSON["ticket"] as? String, "fxc_1")
+        XCTAssertEqual(complete?.bodyJSON["country"] as? String, "TR")
 
         XCTAssertEqual(
             try parseGoogleRedirect(URL(string: "myapp://auth?fox_error=access_denied")!),
@@ -287,8 +293,198 @@ final class FoxLoginClientTests: XCTestCase {
             XCTAssertEqual(error.details["field"], "username")
         }
     }
+
+    func testProfileReadAndUpdateWithTheAccessToken() async throws {
+        let transport = MockTransport(routes: [
+            "/v1/client/sign_in": .response(status: 200, body: merged(["user": testUser], pair(1))),
+            "/v1/client/profile": .handler { call in
+                var user = testUser
+                if call.method == "PATCH" {
+                    user["name"] = call.bodyJSON["name"] ?? NSNull()
+                    user["profile"] = call.bodyJSON["profile"] ?? NSNull()
+                } else {
+                    user["profile"] = ["username": "a"] as [String: Any]
+                }
+                return (200, user, [:])
+            },
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        do {
+            _ = try await fox.getProfile()
+            XCTFail("expected signed_out")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "signed_out")
+            XCTAssertEqual(error.status, 401)
+        }
+
+        _ = try await fox.signIn(email: "a@b.com", password: "pw")
+        let me = try await fox.getProfile()
+        XCTAssertEqual(me.profile?["username"], "a")
+
+        let updated = try await fox.updateProfile(name: "Ece", profile: ["username": "ece"])
+        XCTAssertEqual(updated.name, "Ece")
+        let stored = await fox.user
+        XCTAssertEqual(stored?.profile?["username"], "ece")
+
+        let calls = await transport.recorder.calls
+        let last = calls.last
+        XCTAssertEqual(last?.method, "PATCH")
+        XCTAssertEqual(last?.path, "/v1/client/profile")
+        XCTAssertEqual(last?.host, "eu.auth.foxlogin.app")
+        XCTAssertEqual(last?.headers["authorization"], "Bearer at1")
+        XCTAssertEqual(last?.bodyJSON["name"] as? String, "Ece")
+    }
+
+    func testMultiRegionSignUpGoesToTheCountrysRegionAndSignInToTheAddresssRegion() async throws {
+        let transport = MockTransport(routes: regionRoutes(countries: ["TR": "TR"]))
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        try await fox.signUp(email: "ayse@anka.com.tr", password: "correct horse battery", country: "tr")
+        var calls = await transport.recorder.calls
+        XCTAssertTrue(hits(calls, "tr.auth.foxlogin.app", "/v1/client/sign_up"))
+        XCTAssertFalse(hits(calls, "eu.auth.foxlogin.app", "/v1/client/sign_up"), "never sent to the wrong region")
+        let region = await fox.regionForCountry("tr")
+        XCTAssertEqual(region, "TR")
+        let other = await fox.regionForCountry("DE")
+        XCTAssertEqual(other, "EU")
+
+        _ = try await fox.verifySignUp(email: "ayse@anka.com.tr", code: "123456")
+        let user = await fox.user
+        XCTAssertEqual(user?.region, "TR")
+        try await fox.refresh()
+        await fox.signOut()
+        calls = await transport.recorder.calls
+        XCTAssertTrue(hits(calls, "tr.auth.foxlogin.app", "/v1/client/sign_up/verify"))
+        XCTAssertTrue(hits(calls, "tr.auth.foxlogin.app", "/v1/client/token"), "refresh at the session's region")
+        XCTAssertTrue(hits(calls, "tr.auth.foxlogin.app", "/v1/client/sign_out"))
+
+        let freshTransport = MockTransport(routes: regionRoutes(countries: ["TR": "TR"]))
+        let fresh = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: freshTransport)
+        let result = try await fresh.signIn(email: "ayse@anka.com.tr", password: "correct horse battery")
+        guard case .signedIn(let signedIn) = result else { return XCTFail("expected signedIn") }
+        XCTAssertEqual(signedIn.id, "usr_tr_1")
+        let freshCalls = await freshTransport.recorder.calls
+        XCTAssertTrue(hits(freshCalls, "eu.auth.foxlogin.app", "/v1/client/locate"))
+        XCTAssertTrue(hits(freshCalls, "tr.auth.foxlogin.app", "/v1/client/sign_in"))
+    }
+
+    func testWrongRegionSignUpIsRetriedOnceAtTheAnsweredRegion() async throws {
+        // The application maps no country to TR, so the sign-up starts at EU and is told to go to TR.
+        let transport = MockTransport(routes: regionRoutes(countries: [:]))
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+        try await fox.signUp(email: "ayse@anka.com.tr", password: "correct horse battery", country: "TR")
+        let calls = await transport.recorder.calls
+        XCTAssertTrue(hits(calls, "eu.auth.foxlogin.app", "/v1/client/sign_up"))
+        XCTAssertTrue(hits(calls, "tr.auth.foxlogin.app", "/v1/client/sign_up"))
+        XCTAssertEqual(calls.filter { $0.path == "/v1/client/sign_up" }.count, 2)
+
+        // A region host override wins over the host in the wrong_region answer.
+        let overridden = MockTransport(routes: regionRoutes(countries: [:]))
+        let local = try FoxLoginClient(
+            publishableKey: "pk_live_eu_x",
+            regionHosts: ["tr": URL(string: "http://localhost:8082/")!],
+            storage: MemorySessionStorage(),
+            transport: overridden
+        )
+        try await local.signUp(email: "ayse@anka.com.tr", password: "correct horse battery", country: "TR")
+        _ = try await local.verifySignUp(email: "ayse@anka.com.tr", code: "123456")
+        try await local.refresh()
+        let localCalls = await overridden.recorder.calls
+        XCTAssertTrue(hits(localCalls, "localhost", "/v1/client/sign_up"))
+        XCTAssertTrue(hits(localCalls, "localhost", "/v1/client/sign_up/verify"))
+        XCTAssertTrue(hits(localCalls, "localhost", "/v1/client/token"), "the session's region uses the override")
+    }
+
+    func testSignUpRejectsAMalformedEmailOrPhoneBeforeSending() async throws {
+        let transport = MockTransport(routes: regionRoutes(countries: ["TR": "TR"]))
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        do {
+            try await fox.signUp(email: "not-an-email", password: "xxxxxxxxxx", country: "DE")
+            XCTFail("expected invalid_email")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "invalid_email")
+            XCTAssertEqual(error.status, 0)
+            XCTAssertEqual(error.details["field"], "email")
+        }
+
+        do {
+            try await fox.signUp(email: "a@b.co", password: "xxxxxxxxxx", country: "DE", profile: ["phone": "0532 123"])
+            XCTFail("expected invalid_field")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "invalid_field")
+            XCTAssertEqual(error.status, 0)
+            XCTAssertEqual(error.details["field"], "phone")
+        }
+
+        let signUps = await transport.recorder.count(path: "/v1/client/sign_up")
+        XCTAssertEqual(signUps, 0, "nothing was sent")
+    }
+
+    func testValidators() {
+        XCTAssertTrue(isValidEmail("ayse@anka.com.tr"))
+        XCTAssertFalse(isValidEmail("ayse@anka"))
+        XCTAssertFalse(isValidEmail("a b@c.de"))
+        XCTAssertFalse(isValidEmail("a@b..co"))
+        XCTAssertEqual(normalizePhone("+90 (532) 123-45-67"), "+905321234567")
+        XCTAssertNil(normalizePhone("0532 123 45 67"))
+        XCTAssertFalse(isValidPhone("05321234567"), "needs + and the country code")
+        XCTAssertTrue(isValidPhone("+1 415 555 2671"))
+        XCTAssertTrue(isValidUsername("ece_k"))
+        XCTAssertFalse(isValidUsername("ec"))
+        XCTAssertFalse(isValidUsername("a@b"))
+    }
 }
 
+private let trUser: [String: Any] = merged(testUser, ["id": "usr_tr_1", "region": "TR", "country": "TR"])
+
+private func appConfigBody(countries: [String: String]) -> [String: Any] {
+    [
+        "id": "app_1", "name": "A", "region": "EU",
+        "sign_in": ["password": true, "email_code": true],
+        "providers": ["google": ["enabled": false]],
+        "user_fields": ["fields": [String: Any](), "custom": [Any]()],
+        "country_restriction": ["mode": "all", "countries": [String]()],
+        "regions": [
+            "hosts": ["EU": "https://eu.auth.foxlogin.app", "TR": "https://tr.auth.foxlogin.app"],
+            "countries": countries,
+            "default": "EU",
+        ] as [String: Any],
+    ]
+}
+
+/// Two regions behind one mock: EU answers `wrong_region` to sign-ups and
+/// does not know the TR user; `locate` sends `*.tr` addresses to TR.
+private func regionRoutes(countries: [String: String]) -> [String: MockRoute] {
+    let signedIn: @Sendable (RecordedCall) async -> (Int, [String: Any]?, [String: String]) = { call in
+        if call.host.hasPrefix("eu.") {
+            return (401, ["error": ["code": "invalid_credentials", "message": "x"]], [:])
+        }
+        return (200, merged(["user": trUser], pair(3)), [:])
+    }
+    return [
+        "/v1/client/app": .response(status: 200, body: appConfigBody(countries: countries)),
+        "/v1/client/sign_up": .handler { call in
+            if call.host.hasPrefix("eu.") {
+                return (409, ["error": ["code": "wrong_region", "message": "x", "details": ["region": "TR", "host": "https://tr.auth.foxlogin.app"]]], [:])
+            }
+            return (202, ["status": "verification_sent"], [:])
+        },
+        "/v1/client/sign_up/verify": .handler(signedIn),
+        "/v1/client/sign_in": .handler(signedIn),
+        "/v1/client/locate": .handler { call in
+            let isTR = (call.bodyJSON["email"] as? String ?? "").hasSuffix(".tr")
+            return (200, ["region": isTR ? "TR" : "EU", "host": isTR ? "https://tr.auth.foxlogin.app" : "https://eu.auth.foxlogin.app"], [:])
+        },
+        "/v1/client/token": .response(status: 200, body: pair(4)),
+        "/v1/client/sign_out": .response(status: 204, body: nil),
+    ]
+}
+
+private func hits(_ calls: [RecordedCall], _ host: String, _ path: String) -> Bool {
+    calls.contains { $0.host == host && $0.path == path }
+}
 
 private actor Counter {
     private var value = 1

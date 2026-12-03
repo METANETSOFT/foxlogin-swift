@@ -6,6 +6,8 @@ import FoundationNetworking
 
 /// One recorded call made through a `MockTransport`.
 struct RecordedCall: @unchecked Sendable {
+    let host: String
+    let method: String
     let path: String
     let headers: [String: String]
     let bodyJSON: [String: Any]
@@ -44,6 +46,8 @@ final class MockTransport: FoxLoginTransport, @unchecked Sendable {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let path = request.url?.path ?? ""
+        let host = request.url?.host ?? ""
+        let method = request.httpMethod ?? "GET"
         let bodyJSON: [String: Any]
         if let bodyData = request.httpBody, let decoded = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
             bodyJSON = decoded
@@ -54,7 +58,7 @@ final class MockTransport: FoxLoginTransport, @unchecked Sendable {
         for (key, value) in request.allHTTPHeaderFields ?? [:] {
             headerFields[key.lowercased()] = value
         }
-        await recorder.record(RecordedCall(path: path, headers: headerFields, bodyJSON: bodyJSON))
+        await recorder.record(RecordedCall(host: host, method: method, path: path, headers: headerFields, bodyJSON: bodyJSON))
 
         guard let route = routes[path] else {
             return try Self.makeResponse(url: request.url!, status: 404, body: ["error": ["code": "not_found", "message": "nope"]], headers: [:])
@@ -63,7 +67,7 @@ final class MockTransport: FoxLoginTransport, @unchecked Sendable {
         case .response(let status, let body, let headers):
             return try Self.makeResponse(url: request.url!, status: status, body: body, headers: headers)
         case .handler(let handler):
-            let call = RecordedCall(path: path, headers: headerFields, bodyJSON: bodyJSON)
+            let call = RecordedCall(host: host, method: method, path: path, headers: headerFields, bodyJSON: bodyJSON)
             let (status, body, headers) = await handler(call)
             return try Self.makeResponse(url: request.url!, status: status, body: body, headers: headers)
         }
