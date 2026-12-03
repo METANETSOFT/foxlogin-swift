@@ -138,9 +138,72 @@ public actor FoxLoginClient {
     }
 
     /// Always resolves, also when the address already has an account. Check
-    /// email for a verification code next.
-    public func signUp(email: String, password: String, country: String, name: String? = nil) async throws {
-        _ = try await send("/v1/client/sign_up", body: SignUpRequest(email: email, password: password, country: country, name: name))
+    /// email for a verification code next. `profile` holds the values of the
+    /// application's user fields (see `getAppConfig()`).
+    public func signUp(
+        email: String,
+        password: String,
+        country: String,
+        name: String? = nil,
+        profile: [String: JSONValue]? = nil
+    ) async throws {
+        _ = try await send(
+            "/v1/client/sign_up",
+            body: SignUpRequest(email: email, password: password, country: country, name: name, profile: profile)
+        )
+    }
+
+    /// The application's public configuration: name, region, which sign-in
+    /// methods are on, the providers and the user fields the sign-up form
+    /// should show (off / optional / required).
+    public func getAppConfig() async throws -> AppConfig {
+        let data = try await get("/v1/client/app")
+        do {
+            return try decoder.decode(AppConfig.self, from: data)
+        } catch {
+            throw FoxLoginError(status: 0, code: "invalid_response", message: "Could not read the app config: \(error)")
+        }
+    }
+
+    /// The URL that starts Google sign-in; open it with
+    /// `ASWebAuthenticationSession`. `redirectURI` must be one of the
+    /// application's redirect URLs. Fox Login picks the Google app itself
+    /// (its own, or the application's own when set up in the dashboard), so
+    /// the URL is the same in both modes. Read the return with
+    /// `parseGoogleRedirect(_:expectedState:)`.
+    public nonisolated func googleSignInURL(redirectURI: String, state: String? = nil, country: String? = nil) -> URL {
+        var components = URLComponents(string: baseURL.absoluteString + "/v1/oauth/google/start")!
+        var items = [
+            URLQueryItem(name: "publishable_key", value: publishableKey),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+        ]
+        if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
+        if let country, !country.isEmpty { items.append(URLQueryItem(name: "country", value: country)) }
+        // URLComponents leaves ":", "/", "?" and "+" alone in query values; encode them like
+        // URLSearchParams so the redirect URI survives as one parameter.
+        components.percentEncodedQuery = items
+            .map { "\($0.name)=\(Self.formEncode($0.value ?? ""))" }
+            .joined(separator: "&")
+        return components.url!
+    }
+
+    private nonisolated static func formEncode(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    /// Exchanges the `fox_code` from the Google sign-in return for a session.
+    /// Resolves to `.signedIn` or `.mfaRequired`, like `signIn`.
+    @discardableResult
+    public func exchangeGoogleCode(_ code: String) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/oauth/token", body: GoogleCodeRequest(code: code))
+    }
+
+    /// New Google user (`.countryRequired`): creates the account in the
+    /// chosen country and signs in.
+    @discardableResult
+    public func completeGoogleSignUp(ticket: String, country: String) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/oauth/complete", body: GoogleCompleteRequest(ticket: ticket, country: country))
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session
@@ -309,7 +372,21 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
+        return try await perform(request)
+    }
 
+    private func get(_ path: String) async throws -> Data {
+        guard let url = URL(string: baseURL.absoluteString + path) else {
+            throw FoxLoginError(status: 0, code: "invalid_url", message: "Could not build a URL for \(path)")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(publishableKey, forHTTPHeaderField: "X-Fox-Publishable-Key")
+        return try await perform(request)
+    }
+
+    private func perform(_ request: URLRequest) async throws -> Data {
         let data: Data
         let response: HTTPURLResponse
         do {

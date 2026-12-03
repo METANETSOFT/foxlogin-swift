@@ -12,6 +12,9 @@ public struct FoxUser: Codable, Sendable, Equatable {
     public let labels: [String: String]
     public let createdAt: String
     public let lastSignInAt: String?
+    /// Values of the application's user fields (username, phone, custom
+    /// fields…), or `nil` when the user has none.
+    public let profile: [String: JSONValue]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -24,6 +27,7 @@ public struct FoxUser: Codable, Sendable, Equatable {
         case labels
         case createdAt = "created_at"
         case lastSignInAt = "last_sign_in_at"
+        case profile
     }
 
     public init(
@@ -36,7 +40,8 @@ public struct FoxUser: Codable, Sendable, Equatable {
         status: String,
         labels: [String: String],
         createdAt: String,
-        lastSignInAt: String?
+        lastSignInAt: String?,
+        profile: [String: JSONValue]? = nil
     ) {
         self.id = id
         self.region = region
@@ -48,6 +53,7 @@ public struct FoxUser: Codable, Sendable, Equatable {
         self.labels = labels
         self.createdAt = createdAt
         self.lastSignInAt = lastSignInAt
+        self.profile = profile
     }
 }
 
@@ -92,6 +98,117 @@ public enum SignInResult: Sendable, Equatable {
     /// The account has two-factor authentication on. Call
     /// `verifyMfa(mfaToken:code:)` with this token and the user's code.
     case mfaRequired(mfaToken: String)
+}
+
+/// Whether a user field is shown at sign-up (`mode`: `off`, `optional` or
+/// `required`) and whether the user may change it later.
+public struct FieldRule: Codable, Sendable, Equatable {
+    public let mode: String
+    public let editable: Bool
+}
+
+/// An application-defined user field. `type` is `text`, `number`, `date`,
+/// `boolean`, `select` or `url`; `options` is set for `select`.
+public struct CustomField: Codable, Sendable, Equatable {
+    public let key: String
+    public let label: String
+    public let type: String
+    public let mode: String
+    public let editable: Bool
+    public let options: [String]?
+}
+
+/// The public configuration of an application, from `getAppConfig()`:
+/// which sign-in methods are on, the providers and the user fields the
+/// sign-up form should show.
+public struct AppConfig: Codable, Sendable, Equatable {
+    public struct SignInMethods: Codable, Sendable, Equatable {
+        public let password: Bool
+        public let emailCode: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case password
+            case emailCode = "email_code"
+        }
+    }
+
+    public struct ProviderState: Codable, Sendable, Equatable {
+        public let enabled: Bool
+    }
+
+    public struct Providers: Codable, Sendable, Equatable {
+        public let google: ProviderState
+    }
+
+    public struct UserFields: Codable, Sendable, Equatable {
+        public let fields: [String: FieldRule]
+        public let custom: [CustomField]
+    }
+
+    public struct CountryRestriction: Codable, Sendable, Equatable {
+        /// `all` or `only_listed`.
+        public let mode: String
+        public let countries: [String]
+    }
+
+    public let id: String
+    public let name: String
+    public let region: String
+    public let signIn: SignInMethods
+    public let providers: Providers
+    public let userFields: UserFields
+    public let countryRestriction: CountryRestriction
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case region
+        case signIn = "sign_in"
+        case providers
+        case userFields = "user_fields"
+        case countryRestriction = "country_restriction"
+    }
+
+    /// `off`, `optional` or `required` for a built-in or custom field;
+    /// `off` when the application does not know the field.
+    public func fieldMode(_ key: String) -> String {
+        if let rule = userFields.fields[key] { return rule.mode }
+        return userFields.custom.first(where: { $0.key == key })?.mode ?? "off"
+    }
+}
+
+/// The query of the page Google sign-in returned to, read by
+/// `parseGoogleRedirect(_:expectedState:)`.
+public enum GoogleRedirect: Sendable, Equatable {
+    /// `fox_code`: pass to `exchangeGoogleCode(_:)`.
+    case code(String, state: String?)
+    /// `fox_status=country_required` with `fox_ticket`: ask the user's
+    /// country, then call `completeGoogleSignUp(ticket:country:)`.
+    case countryRequired(ticket: String, state: String?)
+    /// `fox_error`, e.g. `access_denied`: the sign-in did not finish.
+    case error(String, state: String?)
+}
+
+/// Reads the URL Google sign-in returned to (for example the callback URL
+/// of `ASWebAuthenticationSession`). Returns `nil` when `url` is not a Fox
+/// Login return (no `fox_code`, `fox_status` or `fox_error`).
+///
+/// When you passed a `state` to `googleSignInURL`, pass the same value as
+/// `expectedState`: a different `state` throws `FoxLoginError` with code
+/// `invalid_state`.
+public func parseGoogleRedirect(_ url: URL, expectedState: String? = nil) throws -> GoogleRedirect? {
+    var query: [String: String] = [:]
+    for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+        query[item.name] = item.value ?? ""
+    }
+    guard query["fox_code"] != nil || query["fox_status"] != nil || query["fox_error"] != nil else { return nil }
+    let state = query["state"]
+    if let expectedState, state != expectedState {
+        throw FoxLoginError(status: 400, code: "invalid_state", message: "The sign-in did not start in this app. Start again.")
+    }
+    if let error = query["fox_error"] { return .error(error, state: state) }
+    if query["fox_status"] == "country_required" { return .countryRequired(ticket: query["fox_ticket"] ?? "", state: state) }
+    return .code(query["fox_code"] ?? "", state: state)
 }
 
 /// A `TokenPair` plus the signed-in user, decoded straight from `sign_up/verify`,
@@ -161,6 +278,16 @@ struct SignUpRequest: Encodable {
     let password: String
     let country: String
     let name: String?
+    let profile: [String: JSONValue]?
+}
+
+struct GoogleCodeRequest: Encodable {
+    let code: String
+}
+
+struct GoogleCompleteRequest: Encodable {
+    let ticket: String
+    let country: String
 }
 
 struct VerifySignUpRequest: Encodable {

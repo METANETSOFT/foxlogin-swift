@@ -8,7 +8,7 @@ sign up, sign in, session refresh and an observable auth state, built on async/a
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.3.0")
+.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.4.0")
 ```
 
 Add `"FoxLogin"` to your target's dependencies.
@@ -76,6 +76,48 @@ try await fox.startPasswordReset(email: "a@b.com") // always resolves
 _ = try await fox.confirmPasswordReset(email: "a@b.com", code: "654321", password: "new-password")
 // ends all other sessions
 ```
+
+### Sign in with Google
+
+```swift
+import AuthenticationServices
+
+// The redirect URI must be listed under Redirect URLs in the dashboard.
+let state = UUID().uuidString
+let startURL = fox.googleSignInURL(redirectURI: "myapp://auth", state: state)
+let session = ASWebAuthenticationSession(url: startURL, callbackURLScheme: "myapp") { url, _ in
+    guard let url else { return }
+    Task {
+        switch try parseGoogleRedirect(url, expectedState: state) {
+        case .code(let code, _)?:
+            try await fox.exchangeGoogleCode(code)                 // .signedIn or .mfaRequired
+        case .countryRequired(let ticket, _)?:
+            try await fox.completeGoogleSignUp(ticket: ticket, country: "TR") // ask the user
+        case .error(let error, _)?:
+            print("Google sign-in did not finish: \(error)")     // e.g. "access_denied"
+        case nil:
+            break                                                 // not a Fox Login return
+        }
+    }
+}
+session.start()
+```
+
+Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
+the same in both cases.
+
+### Sign-up fields
+
+```swift
+let app = try await fox.getAppConfig() // sign-in methods, providers and user fields
+// app.fieldMode("username") == "required" -> show a required username input
+try await fox.signUp(email: email, password: password, country: "TR",
+                     profile: ["username": "ayse", "plan": "pro"])
+```
+
+A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
+(400) or `field_taken` (409); `error.details["field"]` names the field. A sign-in method that is
+off answers `method_disabled` (403). `FoxUser.profile` holds the field values.
 
 ### Session storage
 

@@ -1,7 +1,8 @@
 import Foundation
 
 /// A loosely-typed JSON value, used for the error envelope's open-ended
-/// `details` field.
+/// `details` field and for user profile values. Literals work directly:
+/// `["username": "ayse", "age": 30, "newsletter": true]`.
 public enum JSONValue: Codable, Sendable, Equatable {
     case string(String)
     case number(Double)
@@ -54,5 +55,25 @@ public enum JSONValue: Codable, Sendable, Equatable {
         case .array(let value): return value.map { $0.anyValue as Any }
         case .null: return nil
         }
+    }
+}
+
+extension JSONValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral,
+    ExpressibleByBooleanLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral, ExpressibleByNilLiteral
+{
+    public init(stringLiteral value: String) { self = .string(value) }
+    public init(integerLiteral value: Int) { self = .number(Double(value)) }
+    public init(floatLiteral value: Double) { self = .number(value) }
+    public init(booleanLiteral value: Bool) { self = .bool(value) }
+    public init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
+    public init(dictionaryLiteral elements: (String, JSONValue)...) {
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
+    }
+    public init(nilLiteral: ()) { self = .null }
+
+    /// The string, when this is `.string`.
+    public var stringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
     }
 }

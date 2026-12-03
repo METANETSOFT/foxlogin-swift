@@ -1,3 +1,16 @@
+## 0.4.0 — 2026-12-03
+
+- Google sign-in: `googleSignInURL(redirectURI:state:country:)`,
+  `parseGoogleRedirect(_:expectedState:)` (reads `fox_code`, `fox_status=country_required` +
+  `fox_ticket` or `fox_error`, and checks the state), `exchangeGoogleCode(_:)` (resolves to
+  `.signedIn` or `.mfaRequired`) and `completeGoogleSignUp(ticket:country:)`. Works the same with
+  Fox Login's Google app and with an application's own Google app.
+- `getAppConfig()` returns an `AppConfig` with the application's sign-in methods, providers and
+  user fields (`fieldMode(_:)`); `signUp` takes `profile` with the values of those fields and
+  `FoxUser.profile` holds them. `JSONValue` accepts literals (`["username": "ayse"]`).
+- New error codes `method_disabled`, `missing_field`, `invalid_field` and `field_taken` arrive
+  as `FoxLoginError`; `details["field"]` names the field.
+
 ## 0.3.0
 
 - **Breaking:** `signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` now

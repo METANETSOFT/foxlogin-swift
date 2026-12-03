@@ -190,7 +190,105 @@ final class FoxLoginClientTests: XCTestCase {
         let token9 = try await fox.getToken()
         XCTAssertEqual(token9, "at9")
     }
+
+    func testGoogleStartURLRedirectParsingCodeExchangeAndCountryStep() async throws {
+        var newUser = testUser
+        newUser["country"] = "TR"
+        newUser["profile"] = ["username": "ayse"] as [String: Any]
+        let transport = MockTransport(routes: [
+            "/v1/client/oauth/token": .handler { call in
+                if call.bodyJSON["code"] as? String == "fx1" {
+                    return (200, merged(["user": testUser], pair(7)), [:])
+                }
+                return (400, ["error": ["code": "invalid_code", "message": "no"]], [:])
+            },
+            "/v1/client/oauth/complete": .response(status: 200, body: merged(["user": newUser], pair(8))),
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        XCTAssertEqual(
+            fox.googleSignInURL(redirectURI: "myapp://auth", state: "s1", country: "TR").absoluteString,
+            "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=myapp%3A%2F%2Fauth&state=s1&country=TR"
+        )
+        XCTAssertFalse(fox.googleSignInURL(redirectURI: "myapp://auth").absoluteString.contains("state="))
+
+        XCTAssertNil(try parseGoogleRedirect(URL(string: "myapp://auth")!))
+        XCTAssertThrowsError(try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=other")!, expectedState: "s1")) { error in
+            XCTAssertEqual((error as? FoxLoginError)?.code, "invalid_state")
+        }
+        let ok = try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=s1")!, expectedState: "s1")
+        guard case .code(let code, _)? = ok else { return XCTFail("expected .code") }
+        let result = try await fox.exchangeGoogleCode(code)
+        guard case .signedIn = result else { return XCTFail("expected signedIn") }
+        let token7 = try await fox.getToken()
+        XCTAssertEqual(token7, "at7")
+
+        let country = try parseGoogleRedirect(URL(string: "myapp://auth?fox_status=country_required&fox_ticket=fxc_1")!)
+        guard case .countryRequired(let ticket, _)? = country else { return XCTFail("expected .countryRequired") }
+        let done = try await fox.completeGoogleSignUp(ticket: ticket, country: "TR")
+        guard case .signedIn(let user) = done else { return XCTFail("expected signedIn") }
+        XCTAssertEqual(user.country, "TR")
+        XCTAssertEqual(user.profile?["username"], "ayse")
+
+        let calls = await transport.recorder.calls
+        XCTAssertEqual(calls[0].headers["x-fox-publishable-key"], "pk_live_eu_x")
+        XCTAssertEqual(calls[1].bodyJSON["ticket"] as? String, "fxc_1")
+        XCTAssertEqual(calls[1].bodyJSON["country"] as? String, "TR")
+
+        XCTAssertEqual(
+            try parseGoogleRedirect(URL(string: "myapp://auth?fox_error=access_denied")!),
+            .error("access_denied", state: nil)
+        )
+    }
+
+    func testAppConfigSignUpProfileAndFieldErrors() async throws {
+        let appConfig: [String: Any] = [
+            "id": "app_1", "name": "A", "region": "EU",
+            "sign_in": ["password": true, "email_code": false],
+            "providers": ["google": ["enabled": true]],
+            "user_fields": [
+                "fields": ["username": ["mode": "required", "editable": true]],
+                "custom": [["key": "plan", "label": "Plan", "type": "select", "mode": "optional", "editable": true, "options": ["free", "pro"]]],
+            ],
+            "country_restriction": ["mode": "all", "countries": [String]()],
+        ]
+        let transport = MockTransport(routes: [
+            "/v1/client/app": .response(status: 200, body: appConfig),
+            "/v1/client/sign_up": .handler { call in
+                let profile = call.bodyJSON["profile"] as? [String: Any]
+                if profile?["username"] as? String == "ayse" {
+                    return (202, ["status": "verification_sent"], [:])
+                }
+                return (409, ["error": ["code": "field_taken", "message": "Taken", "details": ["field": "username"]]], [:])
+            },
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        let app = try await fox.getAppConfig()
+        XCTAssertFalse(app.signIn.emailCode)
+        XCTAssertTrue(app.providers.google.enabled)
+        XCTAssertEqual(app.fieldMode("username"), "required")
+        XCTAssertEqual(app.fieldMode("plan"), "optional")
+        XCTAssertEqual(app.fieldMode("phone"), "off")
+        XCTAssertEqual(app.userFields.custom.first?.options, ["free", "pro"])
+
+        try await fox.signUp(email: "a@b.com", password: "pw", country: "TR", profile: ["username": "ayse", "plan": "pro"])
+        let calls = await transport.recorder.calls
+        XCTAssertEqual(calls[0].path, "/v1/client/app")
+        XCTAssertEqual(calls[0].headers["x-fox-publishable-key"], "pk_live_eu_x")
+        XCTAssertEqual((calls[1].bodyJSON["profile"] as? [String: Any])?["plan"] as? String, "pro")
+
+        do {
+            try await fox.signUp(email: "b@b.com", password: "pw", country: "TR", profile: ["username": "taken"])
+            XCTFail("expected FoxLoginError")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertEqual(error.code, "field_taken")
+            XCTAssertEqual(error.details["field"], "username")
+        }
+    }
 }
+
 
 private actor Counter {
     private var value = 1
