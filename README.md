@@ -8,7 +8,7 @@ sign up, sign in, session refresh and an observable auth state, built on async/a
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.9.0")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "0.9.0")
 ```
 
 Add `"FoxLogin"` to your target's dependencies.
