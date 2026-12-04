@@ -13,6 +13,7 @@ import FoundationNetworking
 /// switch try await fox.verifySignUp(email: email, code: code) {
 /// case .signedIn(let user): print("signed in as \(user.email)")
 /// case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: totpCode)
+/// case .mfaSetupRequired(let mfaToken): _ = try await fox.setupTotp(mfaToken: mfaToken)
 /// }
 /// let token = try await fox.getToken() // send to your backend as Bearer
 /// ```
@@ -216,6 +217,26 @@ public actor FoxLoginClient {
         return host
     }
 
+    /// The region host of the user with this phone number (SMS sign-in).
+    /// Asks Fox Login once per number and caches it; falls back to the entry
+    /// host on servers without `locate`.
+    private func hostForPhone(_ phone: String) async throws -> String {
+        let key = "phone:\(normalizePhone(phone) ?? phone.trimmingCharacters(in: .whitespacesAndNewlines))"
+        if let known = emailHosts[key] { return known }
+        let located: LocateResponse
+        do {
+            let data = try await send("/v1/client/locate", body: PhoneRequest(phone: phone))
+            located = try decoder.decode(LocateResponse.self, from: data)
+        } catch let error as FoxLoginError where error.code == "rate_limited" || error.code == "invalid_publishable_key" {
+            throw error
+        } catch {
+            return entryHost
+        }
+        let host = hostOverrides[located.region.uppercased()] ?? Self.stripTrailingSlash(located.host)
+        emailHosts[key] = host
+        return host
+    }
+
     /// Host of the signed-in user's region (refresh, sign-out, profile).
     private func sessionHost() async -> String {
         guard let current = session else { return entryHost }
@@ -244,16 +265,7 @@ public actor FoxLoginClient {
         guard isValidEmail(email) else {
             throw FoxLoginError(status: 0, code: "invalid_email", message: "Enter a valid email address.", details: ["field": "email"])
         }
-        if case .string(let phone)? = profile?["phone"],
-           !phone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           normalizePhone(phone) == nil {
-            throw FoxLoginError(
-                status: 0,
-                code: "invalid_field",
-                message: "phone: an international number such as +905321234567.",
-                details: ["field": "phone"]
-            )
-        }
+        try Self.checkProfilePhone(profile)
         let body = SignUpRequest(email: email, password: password, country: country, name: name, profile: profile)
         // The user is stored in their country's region: send the sign-up to that region's host.
         let region = await regionForCountry(country)
@@ -293,6 +305,20 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "invalid_response", message: "Could not read the app config: \(error)")
         }
+    }
+
+    /// The visitor's IP country and whether the application lets them sign
+    /// up / sign in from there (dashboard: Login settings › General › only
+    /// listed countries + IP check). Use it to explain before the form; the
+    /// server enforces it anyway (`ip_country_not_allowed`, 403).
+    ///
+    /// ```swift
+    /// let ip = try await fox.checkIp()
+    /// if !ip.signUpAllowed { /* "Sign-up is not available in your country." */ }
+    /// ```
+    public func checkIp() async throws -> IpCheck {
+        let data = try await get("/v1/client/ip")
+        return try decoder.decode(IpCheck.self, from: data)
     }
 
     /// Is this username or phone number valid and still free in the
@@ -349,11 +375,34 @@ public actor FoxLoginClient {
         return try await completeSignIn("/v1/client/oauth/token", body: GoogleCodeRequest(code: code), host: host)
     }
 
-    /// New Google user (`.countryRequired`): creates the account in the
-    /// chosen country and signs in.
+    /// New Google user (`.countryRequired` / `.profileRequired`): creates
+    /// the account and signs in. `country` is needed unless the redirect
+    /// carried one; `profile` holds the required fields from
+    /// `.profileRequired` (and optional ones). A `profile["phone"]` that is
+    /// not an international number throws `invalid_field` before anything is
+    /// sent; server field errors (`missing_field`, `invalid_field`,
+    /// `field_taken`) can be fixed and sent again with the same ticket.
     @discardableResult
-    public func completeGoogleSignUp(ticket: String, country: String) async throws -> SignInResult {
-        try await completeSignIn("/v1/client/oauth/complete", body: GoogleCompleteRequest(ticket: ticket, country: country))
+    public func completeGoogleSignUp(ticket: String, country: String? = nil, profile: [String: JSONValue]? = nil) async throws -> SignInResult {
+        try Self.checkProfilePhone(profile)
+        return try await completeSignIn("/v1/client/oauth/complete", body: GoogleCompleteRequest(ticket: ticket, country: country, profile: profile))
+    }
+
+    private static func invalidPhoneError() -> FoxLoginError {
+        FoxLoginError(
+            status: 0,
+            code: "invalid_field",
+            message: "phone: an international number such as +905321234567.",
+            details: ["field": "phone"]
+        )
+    }
+
+    private static func checkProfilePhone(_ profile: [String: JSONValue]?) throws {
+        if case .string(let phone)? = profile?["phone"],
+           !phone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           normalizePhone(phone) == nil {
+            throw invalidPhoneError()
+        }
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session
@@ -367,6 +416,9 @@ public actor FoxLoginClient {
         case .mfaRequired(let mfaToken):
             mfaHosts[mfaToken] = usedHost
             return .mfaRequired(mfaToken: mfaToken)
+        case .mfaSetupRequired(let mfaToken):
+            mfaHosts[mfaToken] = usedHost
+            return .mfaSetupRequired(mfaToken: mfaToken)
         case .session(let session):
             // The session belongs to the user's region (a Google sign-up may be created elsewhere).
             var regionHost = usedHost
@@ -408,6 +460,91 @@ public actor FoxLoginClient {
         mfaHosts.removeValue(forKey: mfaToken)
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
         return payload.user
+    }
+
+    // MARK: - Two-factor setup
+
+    /// Starts two-factor setup: returns the secret and an `otpauth://` URL to
+    /// show as a QR code. For the signed-in user, or with `mfaToken` from
+    /// `.mfaSetupRequired` during a sign-in in an application that requires
+    /// 2FA. Not active until `enableTotp(code:mfaToken:)`.
+    public func setupTotp(mfaToken: String? = nil) async throws -> TotpSetup {
+        let data = try await mfaCall("/v1/client/mfa/totp/setup", code: nil, mfaToken: mfaToken)
+        let r = try decoder.decode(TotpSetupResponse.self, from: data)
+        return TotpSetup(secret: r.secret, otpauthURL: r.otpauthURL)
+    }
+
+    /// Turns 2FA on with the first code from the authenticator app. Returns
+    /// the one-time recovery codes (empty when the application turned them
+    /// off) — show them once. With `mfaToken` the waiting sign-in finishes
+    /// too: the session is stored and `user` is the signed-in user.
+    @discardableResult
+    public func enableTotp(code: String, mfaToken: String? = nil) async throws -> TotpEnabled {
+        let data = try await mfaCall("/v1/client/mfa/totp/enable", code: code, mfaToken: mfaToken)
+        let r = try decoder.decode(TotpEnableResponse.self, from: data)
+        var user: FoxUser?
+        if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
+           let refreshToken = r.refreshToken, let expiresIn = r.expiresIn {
+            let host = mfaHosts[mfaToken] ?? entryHost
+            mfaHosts.removeValue(forKey: mfaToken)
+            let tokens = TokenPair(
+                sessionId: r.sessionId ?? "",
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                tokenType: r.tokenType ?? "Bearer",
+                expiresIn: expiresIn
+            )
+            try await save(user: signedIn, tokens: tokens, host: host)
+            user = signedIn
+        }
+        return TotpEnabled(recoveryCodes: r.recoveryCodes ?? [], user: user)
+    }
+
+    /// Turns 2FA off for the signed-in user; needs a current code (or a
+    /// recovery code). Throws `signed_out` (401) when nobody is signed in.
+    public func disableTotp(code: String) async throws {
+        _ = try await mfaCall("/v1/client/mfa/totp/disable", code: code, mfaToken: nil)
+    }
+
+    /// A 2FA call with the access token, or (during a sign-in) with the
+    /// setup `mfaToken` in the body, sent to the host that issued it.
+    private func mfaCall(_ path: String, code: String?, mfaToken: String?) async throws -> Data {
+        if let mfaToken {
+            return try await send(path, body: MfaCallRequest(code: code, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+        }
+        let token = try await requireToken()
+        let body: Data
+        do {
+            body = try encoder.encode(MfaCallRequest(code: code, mfaToken: nil))
+        } catch {
+            throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
+        }
+        let host = await sessionHost()
+        return try await request("POST", path, host: host, bearer: token, body: body)
+    }
+
+    // MARK: - SMS sign-in
+
+    /// SMS sign-in, step 1: sends a 6-digit code to the user with this phone
+    /// number (international format, e.g. `"+905321234567"`). Always
+    /// resolves, also when no account has the number. Needs SMS sign-in
+    /// turned on for the application. A number that is not international
+    /// throws `invalid_field` (`details["field"]` `"phone"`) before anything
+    /// is sent.
+    public func sendSmsCode(phone: String) async throws {
+        guard let normalized = normalizePhone(phone) else { throw Self.invalidPhoneError() }
+        let host = try await hostForPhone(normalized)
+        _ = try await send("/v1/client/sign_in/sms", body: PhoneRequest(phone: normalized), host: host)
+    }
+
+    /// SMS sign-in, step 2: the code from the SMS signs the user in.
+    /// Resolves to `.signedIn`, `.mfaRequired` or `.mfaSetupRequired`, like
+    /// `signIn`.
+    @discardableResult
+    public func signInWithSms(phone: String, code: String) async throws -> SignInResult {
+        let normalized = normalizePhone(phone) ?? phone
+        let host = try await hostForPhone(normalized)
+        return try await completeSignIn("/v1/client/sign_in/sms/verify", body: SmsVerifyRequest(phone: normalized, code: code), host: host)
     }
 
     /// Emails a one-time sign-in code. Always resolves, also when the

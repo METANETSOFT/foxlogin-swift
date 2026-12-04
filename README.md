@@ -8,7 +8,7 @@ sign up, sign in, session refresh and an observable auth state, built on async/a
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.6.0")
+.package(url: "https://github.com/foxlogin/foxlogin-swift.git", from: "0.9.0")
 ```
 
 Add `"FoxLogin"` to your target's dependencies.
@@ -35,11 +35,15 @@ case .mfaRequired(let mfaToken):
     // ask the user for their authenticator app's 6-digit code, then:
     let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
     print("signed in as \(user.email) after MFA")
+case .mfaSetupRequired(let mfaToken):
+    // the application requires 2FA: see "Two-factor authentication" below
+    _ = try await fox.setupTotp(mfaToken: mfaToken)
 }
 
-// `signIn`, `verifySignUp`, `signInWithCode` and `confirmPasswordReset` all resolve to a
-// `SignInResult`: `.signedIn(user)` (the session is stored) or `.mfaRequired(mfaToken:)`
-// (nothing is stored — ask the user for their code and call `verifyMfa`).
+// `signIn`, `verifySignUp`, `signInWithCode`, `signInWithSms` and `confirmPasswordReset` all
+// resolve to a `SignInResult`: `.signedIn(user)` (the session is stored), `.mfaRequired(mfaToken:)`
+// (nothing is stored — ask the user for their code and call `verifyMfa`) or
+// `.mfaSetupRequired(mfaToken:)` (the application requires 2FA and the user has none yet).
 _ = try await fox.signIn(email: "a@b.com", password: "secret12")
 
 // Send this as `Authorization: Bearer <token>` to your backend. Refreshes
@@ -113,6 +117,7 @@ try await fox.sendSignInCode(email: "a@b.com") // always resolves
 switch try await fox.signInWithCode(email: "a@b.com", code: "123456") {
 case .signedIn(let user): print("signed in as \(user.email)")
 case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
+case .mfaSetupRequired(let mfaToken): _ = try await fox.setupTotp(mfaToken: mfaToken)
 }
 
 try await fox.startPasswordReset(email: "a@b.com") // always resolves
@@ -136,6 +141,11 @@ let session = ASWebAuthenticationSession(url: startURL, callbackURLScheme: "myap
             try await fox.exchangeGoogleCode(code, region: region) // .signedIn or .mfaRequired
         case .countryRequired(let ticket, _)?:
             try await fox.completeGoogleSignUp(ticket: ticket, country: "TR") // ask the user
+        case .profileRequired(let ticket, let fields, let country, _)?:
+            // The application requires fields Google doesn't give (`fields`, e.g. ["username"]).
+            // Ask for them (and the country when `country` is nil); fix errors and send again.
+            try await fox.completeGoogleSignUp(ticket: ticket, country: country ?? "TR",
+                                               profile: ["username": "ada"])
         case .error(let error, _)?:
             print("Google sign-in did not finish: \(error)")     // e.g. "access_denied"
         case nil:
@@ -148,6 +158,45 @@ session.start()
 
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
 the same in both cases.
+
+### Sign in with an SMS code
+
+```swift
+// Dashboard › Login settings › SMS. Users need a phone number in their profile.
+try await fox.sendSmsCode(phone: "+905321234567") // always resolves; invalid_field for a bad number
+let result = try await fox.signInWithSms(phone: "+905321234567", code: "123456")
+```
+
+The code is sent from (and checked at) the region of the user with that number.
+
+### Only some countries (IP check)
+
+```swift
+// Dashboard › Login settings › General: "Only listed countries" + IP check (sign-up, sign-in).
+let ip = try await fox.checkIp() // country "US", signUpAllowed false, signInAllowed true, ipCheck true
+if !ip.signUpAllowed { print("Sign-up is not available in your country.") }
+// The server refuses anyway with FoxLoginError code "ip_country_not_allowed" (403).
+```
+
+### Two-factor authentication
+
+```swift
+// The signed-in user turns 2FA on in their settings:
+let setup = try await fox.setupTotp()                 // show setup.otpauthURL as a QR code
+let enabled = try await fox.enableTotp(code: "123456") // first code from the app
+print(enabled.recoveryCodes)                           // show them once
+try await fox.disableTotp(code: "654321")
+
+// Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA
+// sets it up during sign-in, before getting a session.
+if case .mfaSetupRequired(let mfaToken) = try await fox.signIn(email: email, password: password) {
+    let setup = try await fox.setupTotp(mfaToken: mfaToken)
+    let done = try await fox.enableTotp(code: "123456", mfaToken: mfaToken) // signed in
+    print(done.user?.email ?? "", done.recoveryCodes)
+}
+```
+
+`recoveryCodes` is empty when the application turned recovery codes off.
 
 ### Sign-up fields
 

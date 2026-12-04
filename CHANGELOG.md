@@ -1,3 +1,25 @@
+## 0.9.0 — 2026-12-04
+
+Covers the Fox Login JS SDK 0.7.0–0.9.0 (this SDK skipped 0.7.0 and 0.8.0).
+
+- Two-factor: `setupTotp(mfaToken:)` → `TotpSetup` (`secret`, `otpauthURL`),
+  `enableTotp(code:mfaToken:)` → `TotpEnabled` (`recoveryCodes`, `user`) and
+  `disableTotp(code:)`. **Breaking:** `SignInResult` gains `.mfaSetupRequired(mfaToken:)`
+  (application policy "required"); `setupTotp(mfaToken:)` and `enableTotp(code:mfaToken:)`
+  then finish the sign-in and store the session. `recoveryCodes` is empty when the
+  application turned them off.
+- Google: **Breaking:** `GoogleRedirect` gains `.profileRequired(ticket:fields:country:state:)`
+  (`fox_status=profile_required`, `fox_fields`, `fox_country`) when the application requires
+  fields Google does not give. `completeGoogleSignUp(ticket:country:profile:)` takes `profile`,
+  `country` is optional, and a malformed `profile["phone"]` throws `invalid_field` before
+  sending.
+- `checkIp()` → `IpCheck` (`country`, `signUpAllowed`, `signInAllowed`, `ipCheck`): the
+  visitor's IP country and whether the application allows sign-up and sign-in from there. The
+  server refuses with `ip_country_not_allowed` (403).
+- `sendSmsCode(phone:)` and `signInWithSms(phone:code:)`: passwordless sign-in with an SMS
+  code, sent to the region of the user with that phone number (`/v1/client/locate` by phone).
+  A number that is not international throws `invalid_field` before sending.
+
 ## 0.6.0 — 2026-12-04
 
 This SDK skipped 0.5.0; its profile calls ship here.

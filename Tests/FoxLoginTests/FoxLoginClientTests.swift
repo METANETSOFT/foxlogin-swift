@@ -422,6 +422,147 @@ final class FoxLoginClientTests: XCTestCase {
         XCTAssertEqual(signUps, 0, "nothing was sent")
     }
 
+    func testTwoFactorRequiredByTheApplicationSetupAndEnableWithTheMfaTokenFinishTheSignIn() async throws {
+        let transport = MockTransport(routes: [
+            "/v1/client/sign_in": .response(status: 200, body: ["status": "mfa_setup_required", "mfa_token": "mfa_s1"]),
+            "/v1/client/mfa/totp/setup": .handler { call in
+                let ok = call.bodyJSON["mfa_token"] as? String == "mfa_s1" || call.headers["authorization"] == "Bearer at9"
+                return (ok ? 200 : 401, ["secret": "ABC", "otpauth_url": "otpauth://totp/x"], [:])
+            },
+            "/v1/client/mfa/totp/enable": .handler { call in
+                if call.bodyJSON["mfa_token"] as? String == "mfa_s1", call.bodyJSON["code"] as? String == "123456" {
+                    return (200, merged(["recovery_codes": [String](), "user": testUser], pair(9)), [:])
+                }
+                return (400, ["error": ["code": "invalid_mfa_code", "message": "no"]], [:])
+            },
+            "/v1/client/mfa/totp/disable": .response(status: 204, body: nil),
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", regionHosts: ["EU": URL(string: "https://eu.auth.foxlogin.app")!], storage: MemorySessionStorage(), transport: transport)
+
+        // Signed out: the access-token form of the 2FA calls needs a session.
+        do {
+            try await fox.disableTotp(code: "000000")
+            XCTFail("expected signed_out")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "signed_out")
+            XCTAssertEqual(error.status, 401)
+        }
+
+        let result = try await fox.signIn(email: "a@b.com", password: "pw")
+        XCTAssertEqual(result, .mfaSetupRequired(mfaToken: "mfa_s1"))
+        let state = await fox.state
+        XCTAssertEqual(state, .signedOut)
+
+        let setup = try await fox.setupTotp(mfaToken: "mfa_s1")
+        XCTAssertEqual(setup, TotpSetup(secret: "ABC", otpauthURL: "otpauth://totp/x"))
+        let done = try await fox.enableTotp(code: "123456", mfaToken: "mfa_s1")
+        XCTAssertEqual(done.recoveryCodes, [])
+        XCTAssertEqual(done.user?.id, "usr_eu_1")
+        let token = try await fox.getToken()
+        XCTAssertEqual(token, "at9")
+
+        // Signed in: the same calls use the access token.
+        try await fox.disableTotp(code: "654321")
+        let calls = await transport.recorder.calls
+        let disable = calls.first(where: { $0.path == "/v1/client/mfa/totp/disable" })
+        XCTAssertEqual(disable?.headers["authorization"], "Bearer at9")
+        XCTAssertEqual(disable?.bodyJSON["code"] as? String, "654321")
+        XCTAssertNil(disable?.bodyJSON["mfa_token"])
+        let setupCall = calls.first(where: { $0.path == "/v1/client/mfa/totp/setup" })
+        XCTAssertNil(setupCall?.headers["authorization"], "the mfaToken form sends no bearer")
+        XCTAssertEqual(setupCall?.host, "eu.auth.foxlogin.app")
+    }
+
+    func testGoogleProfileRequiredCarriesTheFieldsAndCompleteGoogleSignUpSendsThem() async throws {
+        let adaUser = merged(testUser, ["profile": ["username": "ada"] as [String: Any]])
+        let transport = MockTransport(routes: [
+            "/v1/client/oauth/complete": .handler { call in
+                if (call.bodyJSON["profile"] as? [String: Any])?["username"] as? String == "ada" {
+                    return (200, merged(["user": adaUser], pair(5)), [:])
+                }
+                return (400, ["error": ["code": "missing_field", "message": "no"]], [:])
+            },
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        let redirect = try parseGoogleRedirect(URL(string: "https://a.example/cb?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=DE")!)
+        XCTAssertEqual(redirect, .profileRequired(ticket: "fxc_2", fields: ["username", "phone"], country: "DE", state: nil))
+        let noCountry = try parseGoogleRedirect(URL(string: "https://a.example/cb?fox_status=profile_required&fox_ticket=fxc_3&fox_fields=")!)
+        XCTAssertEqual(noCountry, .profileRequired(ticket: "fxc_3", fields: [], country: nil, state: nil))
+
+        do {
+            try await fox.completeGoogleSignUp(ticket: "fxc_2", profile: ["username": "ada", "phone": "0532"])
+            XCTFail("expected invalid_field")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "invalid_field")
+            XCTAssertEqual(error.details["field"], "phone")
+        }
+        let sentBefore = await transport.recorder.count(path: "/v1/client/oauth/complete")
+        XCTAssertEqual(sentBefore, 0, "nothing was sent")
+
+        let done = try await fox.completeGoogleSignUp(ticket: "fxc_2", profile: ["username": "ada", "phone": "+905321112233"])
+        guard case .signedIn(let user) = done else { return XCTFail("expected signedIn") }
+        XCTAssertEqual(user.profile?["username"], "ada")
+        let calls = await transport.recorder.calls
+        let complete = calls.first(where: { $0.path == "/v1/client/oauth/complete" })
+        XCTAssertEqual(complete?.bodyJSON["ticket"] as? String, "fxc_2")
+        XCTAssertNil(complete?.bodyJSON["country"], "country is optional")
+    }
+
+    func testCheckIpReadsTheIpCountryDecision() async throws {
+        let transport = MockTransport(routes: [
+            "/v1/client/ip": .response(status: 200, body: ["country": "US", "sign_up_allowed": false, "sign_in_allowed": true, "ip_check": true]),
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+        let ip = try await fox.checkIp()
+        XCTAssertEqual(ip, IpCheck(country: "US", signUpAllowed: false, signInAllowed: true, ipCheck: true))
+        let calls = await transport.recorder.calls
+        XCTAssertEqual(calls.first?.method, "GET")
+        XCTAssertEqual(calls.first?.headers["x-fox-publishable-key"], "pk_live_eu_x")
+    }
+
+    func testSmsSignInLocatesByPhoneSendsAndVerifies() async throws {
+        let trSmsUser = merged(testUser, ["region": "TR"])
+        let transport = MockTransport(routes: [
+            "/v1/client/locate": .handler { call in
+                if call.bodyJSON["phone"] as? String == "+905321234567" {
+                    return (200, ["region": "TR", "host": "https://tr.auth.foxlogin.app"], [:])
+                }
+                return (200, [:], [:])
+            },
+            "/v1/client/sign_in/sms": .response(status: 202, body: ["status": "code_sent"]),
+            "/v1/client/sign_in/sms/verify": .handler { call in
+                if call.bodyJSON["code"] as? String == "123456" {
+                    return (200, merged(["user": trSmsUser], pair(3)), [:])
+                }
+                return (400, ["error": ["code": "invalid_code", "message": "no"]], [:])
+            },
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
+
+        do {
+            try await fox.sendSmsCode(phone: "0532")
+            XCTFail("expected invalid_field")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.code, "invalid_field")
+            XCTAssertEqual(error.details["field"], "phone")
+        }
+
+        try await fox.sendSmsCode(phone: "+90 532 123 45 67")
+        let result = try await fox.signInWithSms(phone: "+905321234567", code: "123456")
+        guard case .signedIn = result else { return XCTFail("expected signedIn") }
+        let token = try await fox.getToken()
+        XCTAssertEqual(token, "at3")
+
+        let calls = await transport.recorder.calls
+        let send = calls.first(where: { $0.path == "/v1/client/sign_in/sms" })
+        XCTAssertEqual(send?.host, "tr.auth.foxlogin.app")
+        XCTAssertEqual(send?.bodyJSON["phone"] as? String, "+905321234567", "the number is normalised")
+        let verify = calls.first(where: { $0.path == "/v1/client/sign_in/sms/verify" })
+        XCTAssertEqual(verify?.host, "tr.auth.foxlogin.app")
+        XCTAssertEqual(calls.filter { $0.path == "/v1/client/locate" }.count, 1, "the phone's region is cached")
+    }
+
     func testValidators() {
         XCTAssertTrue(isValidEmail("ayse@anka.com.tr"))
         XCTAssertFalse(isValidEmail("ayse@anka"))

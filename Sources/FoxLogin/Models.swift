@@ -89,15 +89,68 @@ public enum AuthState: Sendable, Equatable {
 }
 
 /// The result of a sign-in step (`signIn`, `verifySignUp`, `signInWithCode`,
-/// `confirmPasswordReset`): either the user is signed in, or the account has
-/// two-factor authentication on and a second factor is needed. Nothing is
-/// stored for `.mfaRequired`; finish with `verifyMfa(mfaToken:code:)`.
+/// `signInWithSms`, `confirmPasswordReset`, Google): either the user is
+/// signed in, or a second factor is needed. Nothing is stored for
+/// `.mfaRequired` / `.mfaSetupRequired`.
 public enum SignInResult: Sendable, Equatable {
     /// The user is signed in; the session has been stored.
     case signedIn(FoxUser)
     /// The account has two-factor authentication on. Call
     /// `verifyMfa(mfaToken:code:)` with this token and the user's code.
     case mfaRequired(mfaToken: String)
+    /// The application requires 2FA and this user has none yet: show the QR
+    /// code from `setupTotp(mfaToken:)`, then `enableTotp(code:mfaToken:)`
+    /// signs in.
+    case mfaSetupRequired(mfaToken: String)
+}
+
+/// The answer of `setupTotp(mfaToken:)`: the secret and an `otpauth://` URL
+/// to show as a QR code.
+public struct TotpSetup: Sendable, Equatable {
+    public let secret: String
+    public let otpauthURL: String
+
+    public init(secret: String, otpauthURL: String) {
+        self.secret = secret
+        self.otpauthURL = otpauthURL
+    }
+}
+
+/// The answer of `enableTotp(code:mfaToken:)`: the one-time recovery codes
+/// (empty when the application turned them off) and, when a waiting
+/// sign-in finished (`mfaToken`), the signed-in user.
+public struct TotpEnabled: Sendable, Equatable {
+    public let recoveryCodes: [String]
+    public let user: FoxUser?
+
+    public init(recoveryCodes: [String], user: FoxUser?) {
+        self.recoveryCodes = recoveryCodes
+        self.user = user
+    }
+}
+
+/// The answer of `checkIp()`: the visitor's IP country (`nil` when unknown)
+/// and whether the application lets them sign up / sign in from there.
+public struct IpCheck: Codable, Sendable, Equatable {
+    public let country: String?
+    public let signUpAllowed: Bool
+    public let signInAllowed: Bool
+    /// Whether the application checks the IP country at all.
+    public let ipCheck: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case country
+        case signUpAllowed = "sign_up_allowed"
+        case signInAllowed = "sign_in_allowed"
+        case ipCheck = "ip_check"
+    }
+
+    public init(country: String?, signUpAllowed: Bool, signInAllowed: Bool, ipCheck: Bool) {
+        self.country = country
+        self.signUpAllowed = signUpAllowed
+        self.signInAllowed = signInAllowed
+        self.ipCheck = ipCheck
+    }
 }
 
 /// Whether a user field is shown at sign-up (`mode`: `off`, `optional` or
@@ -199,6 +252,11 @@ public enum GoogleRedirect: Sendable, Equatable {
     /// `fox_status=country_required` with `fox_ticket`: ask the user's
     /// country, then call `completeGoogleSignUp(ticket:country:)`.
     case countryRequired(ticket: String, state: String?)
+    /// `fox_status=profile_required`: the application requires fields Google
+    /// does not give (`fields`, from `fox_fields`, e.g. `["username"]`).
+    /// Ask for them, and for the country when `country` (`fox_country`) is
+    /// `nil`, then call `completeGoogleSignUp(ticket:country:profile:)`.
+    case profileRequired(ticket: String, fields: [String], country: String?, state: String?)
     /// `fox_error`, e.g. `access_denied`: the sign-in did not finish.
     case error(String, state: String?)
 }
@@ -222,6 +280,11 @@ public func parseGoogleRedirect(_ url: URL, expectedState: String? = nil) throws
     }
     if let error = query["fox_error"] { return .error(error, state: state) }
     if query["fox_status"] == "country_required" { return .countryRequired(ticket: query["fox_ticket"] ?? "", state: state) }
+    if query["fox_status"] == "profile_required" {
+        let fields = (query["fox_fields"] ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        let country = query["fox_country"].flatMap { $0.isEmpty ? nil : $0 }
+        return .profileRequired(ticket: query["fox_ticket"] ?? "", fields: fields, country: country, state: state)
+    }
     let region = query["fox_region"].flatMap { $0.isEmpty ? nil : $0 }
     return .code(query["fox_code"] ?? "", state: state, region: region)
 }
@@ -251,9 +314,10 @@ struct SessionPayload: Decodable {
 }
 
 /// The raw wire shape of a sign-in response: either a `SessionPayload`, or
-/// `{"status":"mfa_required","mfa_token":...}`.
+/// `{"status":"mfa_required" | "mfa_setup_required","mfa_token":...}`.
 enum SignInResponsePayload: Decodable {
     case mfaRequired(mfaToken: String)
+    case mfaSetupRequired(mfaToken: String)
     case session(SessionPayload)
 
     private enum CodingKeys: String, CodingKey {
@@ -263,8 +327,11 @@ enum SignInResponsePayload: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        if let status = try container.decodeIfPresent(String.self, forKey: .status), status == "mfa_required" {
+        let status = try container.decodeIfPresent(String.self, forKey: .status)
+        if status == "mfa_required" {
             self = .mfaRequired(mfaToken: try container.decode(String.self, forKey: .mfaToken))
+        } else if status == "mfa_setup_required" {
+            self = .mfaSetupRequired(mfaToken: try container.decode(String.self, forKey: .mfaToken))
         } else {
             self = .session(try SessionPayload(from: decoder))
         }
@@ -344,7 +411,57 @@ struct GoogleCodeRequest: Encodable {
 
 struct GoogleCompleteRequest: Encodable {
     let ticket: String
-    let country: String
+    let country: String?
+    let profile: [String: JSONValue]?
+}
+
+struct PhoneRequest: Encodable {
+    let phone: String
+}
+
+struct SmsVerifyRequest: Encodable {
+    let phone: String
+    let code: String
+}
+
+struct TotpSetupResponse: Decodable {
+    let secret: String
+    let otpauthURL: String
+    enum CodingKeys: String, CodingKey {
+        case secret
+        case otpauthURL = "otpauth_url"
+    }
+}
+
+/// `totp/enable`: recovery codes, plus a session when an `mfa_token` finished a sign-in.
+struct TotpEnableResponse: Decodable {
+    let recoveryCodes: [String]?
+    let user: FoxUser?
+    let sessionId: String?
+    let accessToken: String?
+    let refreshToken: String?
+    let tokenType: String?
+    let expiresIn: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case recoveryCodes = "recovery_codes"
+        case user
+        case sessionId = "session_id"
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+        case tokenType = "token_type"
+        case expiresIn = "expires_in"
+    }
+}
+
+/// A 2FA call body: `code` (when any) and, during a sign-in, `mfa_token`.
+struct MfaCallRequest: Encodable {
+    let code: String?
+    let mfaToken: String?
+    enum CodingKeys: String, CodingKey {
+        case code
+        case mfaToken = "mfa_token"
+    }
 }
 
 struct VerifySignUpRequest: Encodable {
