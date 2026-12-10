@@ -1,17 +1,20 @@
 # FoxLogin
 
 Official [Fox Login](https://foxlogin.app) client SDK for Swift (iOS 15+ / macOS 12+) —
-sign up, sign in, session refresh and an observable auth state, built on async/await.
+sign up, sign in, social and hosted sign-in, passkeys, two-factor, session refresh and an
+observable auth state, built on async/await.
 
 ## Install
 
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "0.9.0")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", exact: "0.10.0-beta.1")
 ```
 
-Add `"FoxLogin"` to your target's dependencies.
+`from:` does not pick pre-releases, so name the beta exactly (or use `from: "0.9.0"` for the last
+stable release). Add `"FoxLogin"` to your target's dependencies. The package depends on
+[swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE on every platform).
 
 This SDK takes only the publishable key (`pk_live_…`), which is safe to ship in an app. Secret
 keys (`sk_live_…`) and organization API keys (`fk_live_…`) belong on your server, where a server
@@ -31,19 +34,21 @@ try await fox.signUp(email: "a@b.com", password: "secret12", country: "DE")
 switch try await fox.verifySignUp(email: "a@b.com", code: "123456") {
 case .signedIn(let user):
     print("signed in as \(user.email)")
-case .mfaRequired(let mfaToken):
+case .mfaRequired(let mfaToken, _):
+    // the second value lists the factors the user has: "totp", "sms", "passkey"
     // ask the user for their authenticator app's 6-digit code, then:
     let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
     print("signed in as \(user.email) after MFA")
-case .mfaSetupRequired(let mfaToken):
+case .mfaSetupRequired(let mfaToken, _):
     // the application requires 2FA: see "Two-factor authentication" below
     _ = try await fox.setupTotp(mfaToken: mfaToken)
 }
 
 // `signIn`, `verifySignUp`, `signInWithCode`, `signInWithSms` and `confirmPasswordReset` all
-// resolve to a `SignInResult`: `.signedIn(user)` (the session is stored), `.mfaRequired(mfaToken:)`
-// (nothing is stored — ask the user for their code and call `verifyMfa`) or
-// `.mfaSetupRequired(mfaToken:)` (the application requires 2FA and the user has none yet).
+// resolve to a `SignInResult`: `.signedIn(user)` (the session is stored),
+// `.mfaRequired(mfaToken:factors:)` (nothing is stored — ask the user for their code and call
+// `verifyMfa`) or `.mfaSetupRequired(mfaToken:factors:)` (the application requires 2FA and the
+// user has none yet).
 _ = try await fox.signIn(email: "a@b.com", password: "secret12")
 
 // Send this as `Authorization: Bearer <token>` to your backend. Refreshes
@@ -116,11 +121,11 @@ Both throw `signed_out` (401) when nobody is signed in. Errors name the field in
 try await fox.sendSignInCode(email: "a@b.com") // always resolves
 switch try await fox.signInWithCode(email: "a@b.com", code: "123456") {
 case .signedIn(let user): print("signed in as \(user.email)")
-case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
-case .mfaSetupRequired(let mfaToken): _ = try await fox.setupTotp(mfaToken: mfaToken)
+case .mfaRequired(let mfaToken, _): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
+case .mfaSetupRequired(let mfaToken, _): _ = try await fox.setupTotp(mfaToken: mfaToken)
 }
 
-try await fox.startPasswordReset(email: "a@b.com") // always resolves
+try await fox.startPasswordReset(email: "a@b.com") // always resolves; returns "code_sent"
 _ = try await fox.confirmPasswordReset(email: "a@b.com", code: "654321", password: "new-password")
 // ends all other sessions
 ```
@@ -148,6 +153,8 @@ let session = ASWebAuthenticationSession(url: startURL, callbackURLScheme: "myap
                                                profile: ["username": "ada"])
         case .error(let error, _)?:
             print("Google sign-in did not finish: \(error)")     // e.g. "access_denied"
+        case .magicLink(let token, let region)?:
+            try await fox.signInWithMagicLink(token: token, region: region) // see "Sign-in links"
         case nil:
             break                                                 // not a Fox Login return
         }
@@ -157,7 +164,8 @@ session.start()
 ```
 
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
-the same in both cases.
+the same in both cases. For Microsoft, GitHub and Apple, and for less code, see
+"Social sign-in and the redirect handler" below.
 
 ### Sign in with an SMS code
 
@@ -189,7 +197,7 @@ try await fox.disableTotp(code: "654321")
 
 // Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA
 // sets it up during sign-in, before getting a session.
-if case .mfaSetupRequired(let mfaToken) = try await fox.signIn(email: email, password: password) {
+if case .mfaSetupRequired(let mfaToken, _) = try await fox.signIn(email: email, password: password) {
     let setup = try await fox.setupTotp(mfaToken: mfaToken)
     let done = try await fox.enableTotp(code: "123456", mfaToken: mfaToken) // signed in
     print(done.user?.email ?? "", done.recoveryCodes)
@@ -197,6 +205,176 @@ if case .mfaSetupRequired(let mfaToken) = try await fox.signIn(email: email, pas
 ```
 
 `recoveryCodes` is empty when the application turned recovery codes off.
+
+### Sign-up in steps
+
+Instead of `signUp` + `verifySignUp` you can ask for the email first, then the code, then the
+password, and create the account only at the end:
+
+```swift
+try await fox.startSignUp(email: "a@b.com", country: "TR") // "verification_sent", always
+try await fox.checkSignUpCode(email: "a@b.com", code: "123456") // "code_valid"; does not use it up
+let result = try await fox.completeSignUp(email: "a@b.com", code: "123456",
+                                          password: "secret12", name: "Ayşe",
+                                          profile: ["username": "ayse"])
+```
+
+`startSignUp` goes to the region of `country` and follows one `wrong_region` answer.
+`completeSignUp` resolves like `signIn`.
+
+### Password reset by link
+
+When the application sends reset links (`app.passwordResetMethod == "link"`), pass the page of
+your app that should open:
+
+```swift
+let status = try await fox.startPasswordReset(email: "a@b.com",
+                                              redirectURL: "https://myapp.example/reset")
+// "link_sent" (or "code_sent" when the application sends codes)
+
+// On that page, with the `prt_…` token from the link:
+try await fox.checkPasswordResetLink(token: token)                 // "valid", or throws
+_ = try await fox.confirmPasswordResetLink(token: token, password: "new-password")
+// signs in and ends the user's other sessions
+```
+
+### Sign-in links
+
+```swift
+try await fox.sendMagicLink(email: "a@b.com", redirectURI: "myapp://auth") // "link_sent", always
+// The email opens myapp://auth?fox_magic=…&fox_region=…; pass that URL to handleRedirect.
+```
+
+`signInWithMagicLink(token:region:)` does the same by hand. Sign-in links carry no `state`.
+
+### Social sign-in and the redirect handler
+
+```swift
+// socialProviders == ["google", "microsoft", "github", "apple"]; app.enabledProviders lists
+// the ones that are on.
+let state = UUID().uuidString
+let startURL = try fox.oauthSignInURL(provider: "github", redirectURI: "myapp://auth", state: state)
+// … open it in ASWebAuthenticationSession, then with the URL it returned to:
+switch try await fox.handleRedirect(url, expectedState: state) {
+case .completed(let result)?:                      // signed in (or .mfaRequired)
+    print(result)
+case .countryRequired(let ticket)?:
+    try await fox.completeGoogleSignUp(ticket: ticket, country: "TR")
+case .profileRequired(let ticket, let fields, let country)?:
+    try await fox.completeGoogleSignUp(ticket: ticket, country: country ?? "TR",
+                                       profile: ["username": "ada"]) // ask for `fields`
+case nil:
+    break                                          // not a Fox Login return
+}
+```
+
+`handleRedirect` exchanges `fox_code` at the `fox_region` host, signs in with a `fox_magic`
+link, and throws `FoxLoginError` for `fox_error` (message "The sign-in did not finish (…).",
+`retryable` false for `access_denied` and `email_not_verified`). An unknown provider throws
+`invalid_provider` (status 0) before anything is sent.
+
+### Hosted pages
+
+Fox Login can serve the sign-in, sign-up and password-reset pages itself. Open one with PKCE
+(S256) and a `state` you keep:
+
+```swift
+let pkce = FoxLoginClient.createPkce()          // keep pkce.verifier until the return
+let state = UUID().uuidString
+let pageURL = try fox.hostedSignInURL(redirectURI: "myapp://auth", state: state,
+                                      codeChallenge: pkce.challenge, page: "sign-in") // or
+                                      // "sign-up", "reset-password"; locale: "tr"
+// … the page returns to myapp://auth?code=…&state=…&fox_region=…
+if let result = try await fox.handleHostedRedirect(url, state: state,
+                                                    codeVerifier: pkce.verifier,
+                                                    redirectURI: "myapp://auth") {
+    print(result)                               // .signedIn(user)
+}
+
+// Sign out on the hosted page (ends the session on the user's region host):
+if let signOutURL = await fox.hostedSignOutURL(redirectURI: "myapp://signed-out") {
+    // open it; on return (fox_status=signed_out or cancelled) call `await fox.signOut()`
+}
+```
+
+`handleHostedRedirect` compares the returned `state` in constant time (a mismatch throws
+`invalid_state` and sends nothing) and exchanges the code at `POST /v1/client/hosted/token` on
+the `fox_region` host. `exchangeHostedCode(code:codeVerifier:redirectURI:region:)` does that by
+hand. A refused code throws `invalid_grant`.
+
+### Invitations
+
+```swift
+// The invitation email links to your app with fox_invitation=fit_…
+let invite = try await fox.lookupInvitation(token: token) // changes nothing
+// invite.email, invite.application.name, invite.inviterName, invite.password.required,
+// invite.userFields (the fields to ask for), invite.labels
+_ = try await fox.acceptInvitation(token: token, password: "secret12", name: "Ayşe")
+```
+
+Both go to the region in the token and follow one `wrong_region` answer. When
+`app.signUpMode == "invitation_only"`, hide your sign-up form.
+
+### Step-up
+
+When your backend answers `403 step_up_required` before a sensitive action, the user proves who
+they are again with their password or a two-factor code (exactly one of them):
+
+```swift
+let proof = try await fox.stepUp(password: "secret12") // or stepUp(code: "123456")
+// proof.authTime, proof.amr (e.g. ["pwd"]), proof.mfa; the stored access token is replaced,
+// so call your backend again with `try await fox.getToken()`.
+```
+
+### SMS two-factor
+
+```swift
+// The signed-in user (or, with mfaToken, a sign-in that returned .mfaSetupRequired):
+try await fox.setupSmsMfa(phone: "+905321234567")      // "code_sent"
+let on = try await fox.enableSmsMfa(code: "123456")    // on.phone; with mfaToken also on.user
+try await fox.sendSmsMfaCode()                         // fresh code before stepUp / removal
+try await fox.removeSmsMfa(code: "123456")
+
+// During sign-in, when .mfaRequired lists "sms":
+try await fox.sendMfaSmsCode(mfaToken: mfaToken)
+let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456", factor: "sms")
+```
+
+### Passkeys
+
+The SDK talks to Fox Login; the passkey prompt itself is Apple's `AuthenticationServices`
+(`ASAuthorizationPlatformPublicKeyCredentialProvider`). `options` is the WebAuthn options
+object from the server (challenge, relying party, user); `credential` is the WebAuthn answer as
+JSON (base64url fields, as a browser's `PublicKeyCredential.toJSON()` gives it). The relying
+party id is `app.passkeys?.rpId`.
+
+```swift
+// Add a passkey (signed in):
+let challenge = try await fox.startPasskeyRegistration()   // challenge.options
+let passkey = try await fox.finishPasskeyRegistration(passkeyToken: challenge.passkeyToken,
+                                                      credential: credentialJSON,
+                                                      name: "iPhone")
+let all = try await fox.listPasskeys()
+_ = try await fox.renamePasskey(id: passkey.id, name: "Work phone")
+try await fox.deletePasskey(id: passkey.id)
+
+// Sign in with a passkey (no email needed):
+let login = try await fox.startPasskeySignIn()
+let result = try await fox.finishPasskeySignIn(passkeyToken: login.passkeyToken,
+                                               credential: assertionJSON)
+
+// As the second factor, when .mfaRequired lists "passkey":
+let step = try await fox.startPasskeyMfa(mfaToken: mfaToken)
+let user = try await fox.finishPasskeyMfa(mfaToken: mfaToken, passkeyToken: step.passkeyToken,
+                                          credential: assertionJSON)
+```
+
+### Application settings
+
+`getAppConfig()` also says which of these the application uses: `signIn.magicLink`,
+`enabledProviders`, `signUpMode` (`public` or `invitation_only`), `passwordResetMethod` (`code`
+or `link`) and `passkeys` (`enabled`, `rpId`). Older servers leave them out; the computed values
+then fall back to `public`, `code`, and Google as the only possible provider.
 
 ### Sign-up fields
 

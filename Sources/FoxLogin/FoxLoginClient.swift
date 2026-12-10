@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -12,8 +13,8 @@ import FoundationNetworking
 /// try await fox.signUp(email: email, password: password, country: "TR")
 /// switch try await fox.verifySignUp(email: email, code: code) {
 /// case .signedIn(let user): print("signed in as \(user.email)")
-/// case .mfaRequired(let mfaToken): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: totpCode)
-/// case .mfaSetupRequired(let mfaToken): _ = try await fox.setupTotp(mfaToken: mfaToken)
+/// case .mfaRequired(let mfaToken, _): _ = try await fox.verifyMfa(mfaToken: mfaToken, code: totpCode)
+/// case .mfaSetupRequired(let mfaToken, _): _ = try await fox.setupTotp(mfaToken: mfaToken)
 /// }
 /// let token = try await fox.getToken() // send to your backend as Bearer
 /// ```
@@ -342,19 +343,44 @@ public actor FoxLoginClient {
     /// application's redirect URLs. Fox Login picks the Google app itself
     /// (its own, or the application's own when set up in the dashboard), so
     /// the URL is the same in both modes. Read the return with
+    /// `handleRedirect(_:expectedState:)` or
     /// `parseGoogleRedirect(_:expectedState:)`.
     public nonisolated func googleSignInURL(redirectURI: String, state: String? = nil, country: String? = nil) -> URL {
-        var components = URLComponents(string: baseURL.absoluteString + "/v1/oauth/google/start")!
+        // "google" is always a valid provider.
+        // swiftlint:disable:next force_try
+        try! oauthSignInURL(provider: "google", redirectURI: redirectURI, state: state, country: country)
+    }
+
+    /// The URL that starts a social sign-in with `provider`: `google`,
+    /// `microsoft`, `github` or `apple` (any other throws `invalid_provider`,
+    /// status 0, `details["field"]` `"provider"`). The return is read like
+    /// Google's — `handleRedirect(_:expectedState:)` — and
+    /// `exchangeGoogleCode` / `completeGoogleSignUp` work for every provider.
+    public nonisolated func oauthSignInURL(provider: String, redirectURI: String, state: String? = nil, country: String? = nil) throws -> URL {
+        guard socialProviders.contains(provider) else {
+            throw FoxLoginError(
+                status: 0,
+                code: "invalid_provider",
+                message: "Provider must be one of: google, microsoft, github, apple.",
+                details: ["field": "provider"]
+            )
+        }
         var items = [
-            URLQueryItem(name: "publishable_key", value: publishableKey),
-            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            ("publishable_key", publishableKey),
+            ("redirect_uri", redirectURI),
         ]
-        if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
-        if let country, !country.isEmpty { items.append(URLQueryItem(name: "country", value: country)) }
-        // URLComponents leaves ":", "/", "?" and "+" alone in query values; encode them like
-        // URLSearchParams so the redirect URI survives as one parameter.
-        components.percentEncodedQuery = items
-            .map { "\($0.name)=\(Self.formEncode($0.value ?? ""))" }
+        if let state, !state.isEmpty { items.append(("state", state)) }
+        if let country, !country.isEmpty { items.append(("country", country)) }
+        return Self.url(baseURL.absoluteString + "/v1/oauth/\(provider)/start", query: items)
+    }
+
+    /// `base` with a query encoded like URLSearchParams. URLComponents
+    /// leaves ":", "/", "?" and "+" alone in query values; encoding them
+    /// keeps a redirect URI as one parameter.
+    private nonisolated static func url(_ base: String, query: [(String, String)]) -> URL {
+        var components = URLComponents(string: base)!
+        components.percentEncodedQuery = query
+            .map { "\($0.0)=\(formEncode($0.1))" }
             .joined(separator: "&")
         return components.url!
     }
@@ -413,12 +439,12 @@ public actor FoxLoginClient {
         let data = try await send(path, body: body, host: usedHost)
         let payload = try decoder.decode(SignInResponsePayload.self, from: data)
         switch payload {
-        case .mfaRequired(let mfaToken):
+        case .mfaRequired(let mfaToken, let factors):
             mfaHosts[mfaToken] = usedHost
-            return .mfaRequired(mfaToken: mfaToken)
-        case .mfaSetupRequired(let mfaToken):
+            return .mfaRequired(mfaToken: mfaToken, factors: factors)
+        case .mfaSetupRequired(let mfaToken, let factors):
             mfaHosts[mfaToken] = usedHost
-            return .mfaSetupRequired(mfaToken: mfaToken)
+            return .mfaSetupRequired(mfaToken: mfaToken, factors: factors)
         case .session(let session):
             // The session belongs to the user's region (a Google sign-up may be created elsewhere).
             var regionHost = usedHost
@@ -450,12 +476,14 @@ public actor FoxLoginClient {
     }
 
     /// Finishes a sign-in that returned `.mfaRequired`: a 6-digit TOTP code
-    /// or a recovery code. Stores the new session and returns the signed-in
-    /// user.
+    /// or a recovery code, or with `factor` `"sms"` the code from
+    /// `sendMfaSmsCode(mfaToken:)`. Stores the new session and returns the
+    /// signed-in user.
     @discardableResult
-    public func verifyMfa(mfaToken: String, code: String) async throws -> FoxUser {
+    public func verifyMfa(mfaToken: String, code: String, factor: String? = nil) async throws -> FoxUser {
         let host = mfaHosts[mfaToken] ?? entryHost
-        let data = try await send("/v1/client/sign_in/mfa", body: VerifyMfaRequest(mfaToken: mfaToken, code: code), host: host)
+        let body = VerifyMfaRequest(mfaToken: mfaToken, code: code, factor: (factor?.isEmpty ?? true) ? nil : factor)
+        let data = try await send("/v1/client/sign_in/mfa", body: body, host: host)
         let payload = try decoder.decode(SessionPayload.self, from: data)
         mfaHosts.removeValue(forKey: mfaToken)
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
@@ -562,11 +590,18 @@ public actor FoxLoginClient {
         return try await completeSignIn("/v1/client/sign_in/email_code/verify", body: SignInWithCodeRequest(email: email, code: code), host: host)
     }
 
-    /// Emails a password reset code. Always resolves, also when the address
-    /// has no account.
-    public func startPasswordReset(email: String) async throws {
+    /// Emails a password reset code, or — when the application's
+    /// `passwordResetMethod` is `link` — a link to your reset page. Returns
+    /// the status, `code_sent` or `link_sent`, also when the address has no
+    /// account. `redirectURL` picks the reset page (one of the application's
+    /// redirect URLs); the link carries a `prt_…` token for
+    /// `checkPasswordResetLink(token:)` and
+    /// `confirmPasswordResetLink(token:password:)`.
+    @discardableResult
+    public func startPasswordReset(email: String, redirectURL: String? = nil) async throws -> String {
         let host = try await hostForEmail(email)
-        _ = try await send("/v1/client/password_reset", body: EmailRequest(email: email), host: host)
+        let url = (redirectURL?.isEmpty ?? true) ? nil : redirectURL
+        return try await status("/v1/client/password_reset", body: PasswordResetRequest(email: email, redirectURL: url), host: host, fallback: "code_sent")
     }
 
     /// Sets a new password with the code emailed by `startPasswordReset`,
@@ -679,7 +714,8 @@ public actor FoxLoginClient {
             user: user,
             refreshToken: current.refreshToken,
             accessToken: current.accessToken,
-            expiresAtMillis: current.expiresAtMillis
+            expiresAtMillis: current.expiresAtMillis,
+            sessionId: current.sessionId
         )
         try await persist(stored)
     }
@@ -700,7 +736,8 @@ public actor FoxLoginClient {
             user: user,
             refreshToken: tokens.refreshToken,
             accessToken: tokens.accessToken,
-            expiresAtMillis: Self.nowMillis() + Int64(tokens.expiresIn) * 1000
+            expiresAtMillis: Self.nowMillis() + Int64(tokens.expiresIn) * 1000,
+            sessionId: tokens.sessionId.isEmpty ? session?.sessionId : tokens.sessionId
         )
         try await persist(stored)
     }
@@ -722,6 +759,509 @@ public actor FoxLoginClient {
 
     private static func nowMillis() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    // MARK: - Contract 0.10 helpers
+
+    /// Posts and reads `{"status": …}`; `fallback` when the body has none.
+    private func status<Body: Encodable>(_ path: String, body: Body, host: String, fallback: String) async throws -> String {
+        let data = try await send(path, body: body, host: host)
+        return Self.statusOf(data, fallback: fallback)
+    }
+
+    private nonisolated static func statusOf(_ data: Data, fallback: String) -> String {
+        if data.isEmpty { return fallback }
+        return (try? JSONDecoder().decode(StatusResponse.self, from: data))?.status ?? fallback
+    }
+
+    /// The host a `prt_<region>_…` or `fit_<region>_…` token belongs to
+    /// (the entry host for other tokens).
+    private func hostOfToken(_ token: String, prefix: String) async -> String {
+        let head = prefix + "_"
+        guard token.hasPrefix(head) else { return entryHost }
+        let rest = token.dropFirst(head.count)
+        guard rest.count > 3 else { return entryHost }
+        let region = rest.prefix(2)
+        let separator = rest.index(rest.startIndex, offsetBy: 2)
+        guard rest[separator] == "_",
+              region.allSatisfy({ $0.isASCII && $0.isLowercase && $0.isLetter }) else { return entryHost }
+        return await hostOf(String(region))
+    }
+
+    /// The host a `409 wrong_region` answer names, or `nil` for any other error.
+    private func wrongRegionHost(_ error: FoxLoginError) -> String? {
+        guard error.code == "wrong_region", let other = error.details["host"]?.stringValue, !other.isEmpty else { return nil }
+        let region = (error.details["region"]?.stringValue ?? "").uppercased()
+        return hostOverrides[region] ?? Self.stripTrailingSlash(other)
+    }
+
+    /// A call with the publishable key and the user's access token, at the
+    /// session's host. Throws `signed_out` (401) when nobody is signed in.
+    private func authed(_ method: String, _ path: String, body: Data? = nil) async throws -> Data {
+        let token = try await requireToken()
+        let host = await sessionHost()
+        return try await request(method, path, host: host, bearer: token, body: body)
+    }
+
+    private func encode<Body: Encodable>(_ body: Body) throws -> Data {
+        do {
+            return try encoder.encode(body)
+        } catch {
+            throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
+        }
+    }
+
+    private nonisolated static func pathSegment(_ value: String) -> String {
+        formEncode(value)
+    }
+
+    // MARK: - Sign-up in steps
+
+    /// Sign-up in steps (email, code, password), step 1: emails a six-digit
+    /// code. No user exists yet. Returns `verification_sent`, also when the
+    /// address already has an account. Sent to the region of `country`
+    /// (following one `wrong_region` answer). `signUp` keeps working; use
+    /// either. A malformed email throws `invalid_email` (status 0) before
+    /// anything is sent.
+    @discardableResult
+    public func startSignUp(email: String, country: String) async throws -> String {
+        guard isValidEmail(email) else {
+            throw FoxLoginError(status: 0, code: "invalid_email", message: "Enter a valid email address.", details: ["field": "email"])
+        }
+        let body = StartSignUpRequest(email: email, country: country)
+        let region = await regionForCountry(country)
+        var host = await hostOf(region)
+        let result: String
+        do {
+            result = try await status("/v1/client/sign_up/start", body: body, host: host, fallback: "verification_sent")
+        } catch let error as FoxLoginError {
+            guard let other = wrongRegionHost(error) else { throw error }
+            host = other
+            result = try await status("/v1/client/sign_up/start", body: body, host: host, fallback: "verification_sent")
+        }
+        emailHosts[email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = host
+        return result
+    }
+
+    /// Step 2: checks the code from the email without using it up. Returns
+    /// `code_valid`; a wrong code throws (`invalid_code`).
+    @discardableResult
+    public func checkSignUpCode(email: String, code: String) async throws -> String {
+        let host = try await hostForEmail(email)
+        return try await status("/v1/client/sign_up/code", body: VerifySignUpRequest(email: email, code: code), host: host, fallback: "code_valid")
+    }
+
+    /// Step 3: creates the account and signs in. Resolves like `signIn`. A
+    /// `profile["phone"]` that is not an international number throws
+    /// `invalid_field` before anything is sent.
+    @discardableResult
+    public func completeSignUp(
+        email: String,
+        code: String,
+        password: String,
+        name: String? = nil,
+        profile: [String: JSONValue]? = nil
+    ) async throws -> SignInResult {
+        try Self.checkProfilePhone(profile)
+        let host = try await hostForEmail(email)
+        let body = CompleteSignUpRequest(email: email, code: code, password: password, name: name, profile: profile)
+        return try await completeSignIn("/v1/client/sign_up/complete", body: body, host: host)
+    }
+
+    // MARK: - Password reset by link
+
+    /// Checks the `prt_…` token from a reset link before showing the form.
+    /// Returns `valid`; a used or expired link throws.
+    @discardableResult
+    public func checkPasswordResetLink(token: String) async throws -> String {
+        let host = await hostOfToken(token, prefix: "prt")
+        return try await status("/v1/client/password_reset/link/check", body: TokenRequest(token: token), host: host, fallback: "valid")
+    }
+
+    /// Sets the new password with the token from a reset link, ends the
+    /// user's other sessions and signs in. Resolves like `signIn`.
+    @discardableResult
+    public func confirmPasswordResetLink(token: String, password: String) async throws -> SignInResult {
+        let host = await hostOfToken(token, prefix: "prt")
+        return try await completeSignIn("/v1/client/password_reset/link/confirm", body: TokenPasswordRequest(token: token, password: password), host: host)
+    }
+
+    // MARK: - Step-up
+
+    /// The signed-in user proves who they are again, with their `password`
+    /// or a two-factor `code` (give exactly one, otherwise `invalid_field`,
+    /// status 0). Your backend asks for this with `403 step_up_required`
+    /// before a sensitive action. The stored access token is replaced by a
+    /// fresh one; the refresh token stays.
+    @discardableResult
+    public func stepUp(password: String? = nil, code: String? = nil) async throws -> StepUpResult {
+        let hasPassword = !(password ?? "").isEmpty
+        let hasCode = !(code ?? "").isEmpty
+        guard hasPassword != hasCode else {
+            throw FoxLoginError(
+                status: 0,
+                code: "invalid_field",
+                message: "Give the password or a code, not both.",
+                details: ["field": .string(hasPassword ? "code" : "password")]
+            )
+        }
+        let body = try encode(StepUpRequest(password: hasPassword ? password : nil, code: hasCode ? code : nil))
+        let data = try await authed("POST", "/v1/client/step_up", body: body)
+        let r = try decoder.decode(StepUpResponse.self, from: data)
+        if let current = session, let accessToken = r.accessToken, !accessToken.isEmpty {
+            let sid = r.sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? current.sessionId
+            let stored = StoredSession(
+                host: current.host,
+                user: current.user,
+                refreshToken: current.refreshToken,
+                accessToken: accessToken,
+                expiresAtMillis: Self.nowMillis() + Int64(r.expiresIn ?? 0) * 1000,
+                sessionId: sid
+            )
+            try await persist(stored)
+        }
+        return StepUpResult(authTime: r.authTime ?? 0, amr: r.amr ?? [], mfa: r.mfa ?? false)
+    }
+
+    // MARK: - Invitations
+
+    /// What an invitation token (`fox_invitation` in the emailed link)
+    /// stands for. Changes nothing. Sent to the region in the `fit_…`
+    /// token, following one `wrong_region` answer.
+    public func lookupInvitation(token: String) async throws -> InvitationInfo {
+        let host = await hostOfToken(token, prefix: "fit")
+        let data: Data
+        do {
+            data = try await send("/v1/client/invitations/lookup", body: TokenRequest(token: token), host: host)
+        } catch let error as FoxLoginError {
+            guard let other = wrongRegionHost(error) else { throw error }
+            data = try await send("/v1/client/invitations/lookup", body: TokenRequest(token: token), host: other)
+        }
+        return try decoder.decode(InvitationInfo.self, from: data)
+    }
+
+    /// Accepts an invitation: creates the invited account and signs it in.
+    /// `password` is needed when the lookup says `password.required`; `name`
+    /// and `profile` carry the fields the invitation did not set. Resolves
+    /// like `signIn`.
+    @discardableResult
+    public func acceptInvitation(
+        token: String,
+        password: String? = nil,
+        name: String? = nil,
+        profile: [String: JSONValue]? = nil
+    ) async throws -> SignInResult {
+        try Self.checkProfilePhone(profile)
+        let body = AcceptInvitationRequest(token: token, password: password, name: name, profile: profile)
+        let host = await hostOfToken(token, prefix: "fit")
+        do {
+            return try await completeSignIn("/v1/client/invitations/accept", body: body, host: host)
+        } catch let error as FoxLoginError {
+            guard let other = wrongRegionHost(error) else { throw error }
+            return try await completeSignIn("/v1/client/invitations/accept", body: body, host: other)
+        }
+    }
+
+    // MARK: - Sign-in links and redirects
+
+    /// Emails a sign-in link that opens `redirectURI` (one of the
+    /// application's redirect URLs) with `fox_magic` and `fox_region`; read
+    /// it with `handleRedirect(_:expectedState:)`. Returns `link_sent`, also
+    /// when the address has no account.
+    @discardableResult
+    public func sendMagicLink(email: String, redirectURI: String) async throws -> String {
+        let host = try await hostForEmail(email)
+        return try await status("/v1/client/sign_in/magic_link", body: MagicLinkRequest(email: email, redirectURI: redirectURI), host: host, fallback: "link_sent")
+    }
+
+    /// Signs in with the `fox_magic` token of a sign-in link, at the host of
+    /// its `fox_region`. Resolves like `signIn`.
+    @discardableResult
+    public func signInWithMagicLink(token: String, region: String? = nil) async throws -> SignInResult {
+        var host = entryHost
+        if let region, !region.isEmpty { host = await hostOf(region) }
+        return try await completeSignIn("/v1/client/sign_in/magic_link/verify", body: TokenRequest(token: token), host: host)
+    }
+
+    /// Reads the URL a social sign-in or an emailed sign-in link returned to
+    /// and finishes what it can: a `fox_code` is exchanged and a `fox_magic`
+    /// link signs in (`.completed`); a new social user needs the country
+    /// (`.countryRequired`) or profile fields (`.profileRequired`). A
+    /// `fox_error` throws `FoxLoginError` with that code and the message
+    /// "The sign-in did not finish (…)." (`retryable` is false for
+    /// `access_denied` and `email_not_verified`). Returns `nil` when `url` is
+    /// not a Fox Login return. `expectedState` is checked like in
+    /// `parseGoogleRedirect(_:expectedState:)`.
+    public func handleRedirect(_ url: URL, expectedState: String? = nil) async throws -> RedirectResult? {
+        guard let redirect = try parseGoogleRedirect(url, expectedState: expectedState) else { return nil }
+        switch redirect {
+        case .magicLink(let token, let region):
+            let result = try await signInWithMagicLink(token: token, region: region)
+            return .completed(result)
+        case .error(let code, _):
+            throw FoxLoginError(
+                status: 400,
+                code: code,
+                message: "The sign-in did not finish (\(code)).",
+                retryable: code != "access_denied" && code != "email_not_verified"
+            )
+        case .profileRequired(let ticket, let fields, let country, _):
+            return .profileRequired(ticket: ticket, fields: fields, country: country)
+        case .countryRequired(let ticket, _):
+            return .countryRequired(ticket: ticket)
+        case .code(let code, _, let region):
+            if code.isEmpty { return nil }
+            let result = try await exchangeGoogleCode(code, region: region)
+            return .completed(result)
+        }
+    }
+
+    // MARK: - SMS two-factor
+
+    /// During a sign-in that returned `.mfaRequired` with `sms` in its
+    /// factors: texts the code. Finish with
+    /// `verifyMfa(mfaToken:code:factor: "sms")`. Returns `code_sent`.
+    @discardableResult
+    public func sendMfaSmsCode(mfaToken: String) async throws -> String {
+        try await status("/v1/client/sign_in/mfa/sms", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost, fallback: "code_sent")
+    }
+
+    /// Starts SMS two-factor: texts a code to `phone`. For the signed-in
+    /// user, or with `mfaToken` from `.mfaSetupRequired`. Not active until
+    /// `enableSmsMfa(code:mfaToken:)`. A number that is not international
+    /// throws `invalid_field` before anything is sent. Returns `code_sent`.
+    @discardableResult
+    public func setupSmsMfa(phone: String, mfaToken: String? = nil) async throws -> String {
+        guard let normalized = normalizePhone(phone) else { throw Self.invalidPhoneError() }
+        let data: Data
+        if let mfaToken {
+            data = try await send("/v1/client/mfa/sms/setup", body: SmsSetupRequest(phone: normalized, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+        } else {
+            let body = try encode(SmsSetupRequest(phone: normalized, mfaToken: nil))
+            data = try await authed("POST", "/v1/client/mfa/sms/setup", body: body)
+        }
+        return Self.statusOf(data, fallback: "code_sent")
+    }
+
+    /// Turns SMS two-factor on with the texted code. With `mfaToken` the
+    /// waiting sign-in finishes too: the session is stored and `user` is the
+    /// signed-in user.
+    @discardableResult
+    public func enableSmsMfa(code: String, mfaToken: String? = nil) async throws -> SmsMfaEnabled {
+        let data = try await mfaCall("/v1/client/mfa/sms/enable", code: code, mfaToken: mfaToken)
+        let r = try decoder.decode(SmsEnableResponse.self, from: data)
+        var user: FoxUser?
+        if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
+           let refreshToken = r.refreshToken, let expiresIn = r.expiresIn {
+            let host = mfaHosts[mfaToken] ?? entryHost
+            mfaHosts.removeValue(forKey: mfaToken)
+            let tokens = TokenPair(
+                sessionId: r.sessionId ?? "",
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                tokenType: r.tokenType ?? "Bearer",
+                expiresIn: expiresIn
+            )
+            try await save(user: signedIn, tokens: tokens, host: host)
+            user = signedIn
+        }
+        return SmsMfaEnabled(phone: r.phone ?? "", user: user)
+    }
+
+    /// Texts a fresh code to the signed-in user's two-factor number (before
+    /// `stepUp` or `removeSmsMfa`). Returns `code_sent`.
+    @discardableResult
+    public func sendSmsMfaCode() async throws -> String {
+        let data = try await mfaCall("/v1/client/mfa/sms/send", code: nil, mfaToken: nil)
+        return Self.statusOf(data, fallback: "code_sent")
+    }
+
+    /// Turns SMS two-factor off for the signed-in user; needs a current code.
+    public func removeSmsMfa(code: String) async throws {
+        _ = try await mfaCall("/v1/client/mfa/sms/remove", code: code, mfaToken: nil)
+    }
+
+    // MARK: - Passkeys
+    //
+    // Hand `PasskeyChallenge.options` to AuthenticationServices
+    // (`ASAuthorizationPlatformPublicKeyCredentialProvider`) and pass its
+    // answer, in WebAuthn's JSON form, as `credential`.
+
+    /// Starts adding a passkey for the signed-in user.
+    public func startPasskeyRegistration() async throws -> PasskeyChallenge {
+        let data = try await authed("POST", "/v1/client/passkeys/register/start")
+        return try decoder.decode(PasskeyChallenge.self, from: data)
+    }
+
+    /// Saves the passkey the authenticator created. `name` defaults on the
+    /// server.
+    @discardableResult
+    public func finishPasskeyRegistration(passkeyToken: String, credential: [String: JSONValue], name: String? = nil) async throws -> Passkey {
+        let body = try encode(FinishPasskeyRegistrationRequest(passkeyToken: passkeyToken, credential: credential, name: (name?.isEmpty ?? true) ? nil : name))
+        let data = try await authed("POST", "/v1/client/passkeys/register/finish", body: body)
+        return try decoder.decode(Passkey.self, from: data)
+    }
+
+    /// The signed-in user's passkeys.
+    public func listPasskeys() async throws -> [Passkey] {
+        let data = try await authed("GET", "/v1/client/passkeys")
+        return try decoder.decode(PasskeyList.self, from: data).data
+    }
+
+    /// Renames one of the signed-in user's passkeys.
+    @discardableResult
+    public func renamePasskey(id: String, name: String) async throws -> Passkey {
+        let body = try encode(RenamePasskeyRequest(name: name))
+        let data = try await authed("PATCH", "/v1/client/passkeys/\(Self.pathSegment(id))", body: body)
+        return try decoder.decode(Passkey.self, from: data)
+    }
+
+    /// Deletes one of the signed-in user's passkeys.
+    public func deletePasskey(id: String) async throws {
+        _ = try await authed("DELETE", "/v1/client/passkeys/\(Self.pathSegment(id))")
+    }
+
+    /// Sign-in with a passkey, step 1: the challenge for the passkey prompt
+    /// (no email needed).
+    public func startPasskeySignIn() async throws -> PasskeyChallenge {
+        let data = try await request("POST", "/v1/client/sign_in/passkey")
+        return try decoder.decode(PasskeyChallenge.self, from: data)
+    }
+
+    /// Step 2: the authenticator's answer signs the user in. Resolves like
+    /// `signIn`.
+    @discardableResult
+    public func finishPasskeySignIn(passkeyToken: String, credential: [String: JSONValue]) async throws -> SignInResult {
+        try await completeSignIn("/v1/client/sign_in/passkey/verify", body: FinishPasskeyRequest(mfaToken: nil, passkeyToken: passkeyToken, credential: credential))
+    }
+
+    /// During a sign-in that returned `.mfaRequired` with `passkey` in its
+    /// factors: the challenge for the passkey prompt.
+    public func startPasskeyMfa(mfaToken: String) async throws -> PasskeyChallenge {
+        let data = try await send("/v1/client/sign_in/mfa/passkey", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+        return try decoder.decode(PasskeyChallenge.self, from: data)
+    }
+
+    /// Finishes the sign-in with the passkey's answer; stores the session
+    /// and returns the signed-in user.
+    @discardableResult
+    public func finishPasskeyMfa(mfaToken: String, passkeyToken: String, credential: [String: JSONValue]) async throws -> FoxUser {
+        let host = mfaHosts[mfaToken] ?? entryHost
+        let body = FinishPasskeyRequest(mfaToken: mfaToken, passkeyToken: passkeyToken, credential: credential)
+        let data = try await send("/v1/client/sign_in/mfa/passkey/verify", body: body, host: host)
+        let payload = try decoder.decode(SessionPayload.self, from: data)
+        mfaHosts.removeValue(forKey: mfaToken)
+        try await save(user: payload.user, tokens: payload.tokenPair, host: host)
+        return payload.user
+    }
+
+    // MARK: - Hosted pages
+
+    /// A fresh PKCE pair (S256): 32 random bytes as the base64url verifier,
+    /// its SHA-256 as the challenge.
+    public nonisolated static func createPkce() -> Pkce {
+        var generator = SystemRandomNumberGenerator()
+        let bytes = (0..<32).map { _ in UInt8.random(in: UInt8.min...UInt8.max, using: &generator) }
+        let verifier = base64URL(Data(bytes))
+        let challenge = base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        return Pkce(verifier: verifier, challenge: challenge)
+    }
+
+    private nonisolated static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// The URL of a hosted page (the sign-in pages Fox Login serves for the
+    /// application): `page` is `sign-in`, `sign-up` or `reset-password`.
+    /// `state` is a random value you keep and compare on return;
+    /// `codeChallenge` comes from `createPkce()`. The page returns to
+    /// `redirectURI` with `code`, `state` and `fox_region`: finish with
+    /// `handleHostedRedirect(_:state:codeVerifier:redirectURI:)`.
+    public nonisolated func hostedSignInURL(
+        redirectURI: String,
+        state: String,
+        codeChallenge: String,
+        page: String = "sign-in",
+        locale: String? = nil
+    ) throws -> URL {
+        guard hostedPages.contains(page) else {
+            throw FoxLoginError(status: 0, code: "invalid_field", message: "page must be sign-in, sign-up or reset-password.", details: ["field": "page"])
+        }
+        guard !state.isEmpty else {
+            throw FoxLoginError(status: 0, code: "invalid_state", message: "state is required: keep it and compare it on return.")
+        }
+        var items = [
+            ("publishable_key", publishableKey),
+            ("redirect_uri", redirectURI),
+            ("state", state),
+            ("code_challenge", codeChallenge),
+            ("code_challenge_method", "S256"),
+        ]
+        if let locale, !locale.isEmpty { items.append(("locale", locale)) }
+        return Self.url(baseURL.absoluteString + "/hosted/\(page)", query: items)
+    }
+
+    /// Exchanges the one-time `code` of a hosted page for the session, at
+    /// `POST /v1/client/hosted/token` on the host of its `fox_region`.
+    /// Compare `state` yourself first, or use `handleHostedRedirect`. A
+    /// refusal is `invalid_grant` (`details["reason"]`). Resolves like
+    /// `signIn`.
+    @discardableResult
+    public func exchangeHostedCode(code: String, codeVerifier: String, redirectURI: String, region: String? = nil) async throws -> SignInResult {
+        var host = entryHost
+        if let region, !region.isEmpty { host = await hostOf(region) }
+        let body = HostedTokenRequest(code: code, codeVerifier: codeVerifier, redirectURI: redirectURI)
+        return try await completeSignIn("/v1/client/hosted/token", body: body, host: host)
+    }
+
+    /// Call with the URL a hosted page returned to. Returns `nil` when the
+    /// URL carries no `code`; otherwise compares its `state` with `state` (a
+    /// mismatch throws `invalid_state` and nothing is sent) and exchanges
+    /// the code with `codeVerifier` at the `fox_region` host.
+    public func handleHostedRedirect(_ url: URL, state: String, codeVerifier: String, redirectURI: String) async throws -> SignInResult? {
+        var query: [String: String] = [:]
+        for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] where query[item.name] == nil {
+            query[item.name] = item.value ?? ""
+        }
+        guard let code = query["code"], !code.isEmpty else { return nil }
+        guard !state.isEmpty, let returned = query["state"], Self.sameText(returned, state) else {
+            throw FoxLoginError(status: 400, code: "invalid_state", message: "The sign-in did not start in this app. Start again.")
+        }
+        return try await exchangeHostedCode(code: code, codeVerifier: codeVerifier, redirectURI: redirectURI, region: query["fox_region"])
+    }
+
+    /// Compares two strings in time that does not depend on where they differ.
+    private nonisolated static func sameText(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8)
+        let y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<x.count {
+            diff |= x[i] ^ y[i]
+        }
+        return diff == 0
+    }
+
+    /// The URL of the hosted sign-out page for the current session, on the
+    /// host of the user's region. The browser comes back to `redirectURI`
+    /// with `fox_status=signed_out` or `cancelled`; call `signOut()` there to
+    /// forget the session locally. `nil` when signed out (or the session was
+    /// stored by an older version without its id).
+    public func hostedSignOutURL(redirectURI: String, state: String? = nil, locale: String? = nil) async -> URL? {
+        await ensureLoaded()
+        guard let sessionId = session?.sessionId, !sessionId.isEmpty else { return nil }
+        var items = [
+            ("publishable_key", publishableKey),
+            ("redirect_uri", redirectURI),
+            ("session_id", sessionId),
+        ]
+        if let state, !state.isEmpty { items.append(("state", state)) }
+        if let locale, !locale.isEmpty { items.append(("locale", locale)) }
+        let host = await sessionHost()
+        return Self.url(host + "/hosted/sign-out", query: items)
     }
 
     // MARK: - HTTP

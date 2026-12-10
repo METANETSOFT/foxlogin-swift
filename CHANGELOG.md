@@ -1,3 +1,47 @@
+## 0.10.0-beta.1 — 2026-12-10
+
+Client parts of SDK contract 0.10 (Fox Login JS SDK 0.10). Pre-release. Not compiled or tested
+locally (no Swift toolchain on the build machine); CI builds and tests it on Linux and macOS.
+
+- Sign-up in steps: `startSignUp(email:country:)` (region of the country, follows one
+  `wrong_region`), `checkSignUpCode(email:code:)` and `completeSignUp(email:code:password:name:profile:)`.
+- Password reset by link: `startPasswordReset(email:redirectURL:)` returns the status
+  (`code_sent` or `link_sent`; `@discardableResult`), `checkPasswordResetLink(token:)` and
+  `confirmPasswordResetLink(token:password:)` at the region in the `prt_…` token.
+- `stepUp(password:code:)` → `StepUpResult` (`authTime`, `amr`, `mfa`): replaces the stored access
+  token, keeps the refresh token.
+- Invitations: `lookupInvitation(token:)` → `InvitationInfo` and
+  `acceptInvitation(token:password:name:profile:)` at the region in the `fit_…` token, following
+  one `wrong_region`. Invitation labels are `JSONValue` (a string or a list of strings).
+- Social providers: `oauthSignInURL(provider:redirectURI:state:country:)` for `google`,
+  `microsoft`, `github` and `apple` (`socialProviders`; anything else throws `invalid_provider`);
+  `googleSignInURL` stays. `handleRedirect(_:expectedState:)` → `RedirectResult` exchanges
+  `fox_code`, signs in with `fox_magic` and throws for `fox_error` ("The sign-in did not finish
+  (…).", not retryable for `access_denied` and `email_not_verified`).
+- Sign-in links: `sendMagicLink(email:redirectURI:)` and `signInWithMagicLink(token:region:)`.
+- SMS two-factor: `setupSmsMfa(phone:mfaToken:)`, `enableSmsMfa(code:mfaToken:)` →
+  `SmsMfaEnabled`, `sendSmsMfaCode()`, `removeSmsMfa(code:)`, and during sign-in
+  `sendMfaSmsCode(mfaToken:)` + `verifyMfa(mfaToken:code:factor: "sms")`.
+- Passkeys: `startPasskeyRegistration()`, `finishPasskeyRegistration(passkeyToken:credential:name:)`,
+  `listPasskeys()`, `renamePasskey(id:name:)`, `deletePasskey(id:)`, `startPasskeySignIn()`,
+  `finishPasskeySignIn(passkeyToken:credential:)`, `startPasskeyMfa(mfaToken:)` and
+  `finishPasskeyMfa(mfaToken:passkeyToken:credential:)`. The passkey prompt itself stays with
+  `AuthenticationServices`.
+- Hosted pages: `FoxLoginClient.createPkce()` (S256), `hostedSignInURL(redirectURI:state:codeChallenge:page:locale:)`,
+  `exchangeHostedCode(code:codeVerifier:redirectURI:region:)` (`POST /v1/client/hosted/token` at
+  `fox_region`), `handleHostedRedirect(_:state:codeVerifier:redirectURI:)` (constant-time state
+  check) and `hostedSignOutURL(redirectURI:state:locale:)`. The stored session now keeps its
+  session id (sessions stored by older versions have none until the next sign-in).
+- `AppConfig`: `signIn.magicLink`, providers `microsoft`/`github`/`apple`, `signUp`,
+  `passwordReset`, `passkeys` (`enabled`, `rpId`) and the computed `signUpMode`,
+  `passwordResetMethod` and `enabledProviders`.
+- **Breaking:** `SignInResult.mfaRequired` and `.mfaSetupRequired` carry the factors the user
+  can use: `.mfaRequired(mfaToken:factors:)` (`totp`, `sms`, `passkey`). Patterns like
+  `case .mfaRequired(let token)` become `case .mfaRequired(let token, _)`.
+- **Breaking:** `GoogleRedirect` gains `.magicLink(token:region:)`; `parseGoogleRedirect` reads
+  `fox_magic` before checking the state.
+- New dependency: [swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE).
+
 ## 0.9.0 — 2026-12-04
 
 Covers the Fox Login JS SDK 0.7.0–0.9.0 (this SDK skipped 0.7.0 and 0.8.0).
