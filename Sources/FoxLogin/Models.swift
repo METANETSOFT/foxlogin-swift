@@ -9,7 +9,10 @@ public struct FoxUser: Codable, Sendable, Equatable {
     public let name: String?
     public let country: String
     public let status: String
-    public let labels: [String: String]
+    /// The user's labels. Each value is `.string` or an `.array` of `.string`
+    /// (a label group with `selection: multiple` holds a list); see
+    /// ``label(_:)`` and ``labelValues(_:)`` for typed reads.
+    public let labels: [String: JSONValue]
     public let createdAt: String
     public let lastSignInAt: String?
     /// Values of the application's user fields (username, phone, custom
@@ -38,7 +41,7 @@ public struct FoxUser: Codable, Sendable, Equatable {
         name: String?,
         country: String,
         status: String,
-        labels: [String: String],
+        labels: [String: JSONValue],
         createdAt: String,
         lastSignInAt: String?,
         profile: [String: JSONValue]? = nil
@@ -54,6 +57,33 @@ public struct FoxUser: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.lastSignInAt = lastSignInAt
         self.profile = profile
+    }
+
+    /// The label `key` when it has a single value; `nil` when the user does
+    /// not have it or it is a list.
+    public func label(_ key: String) -> String? {
+        if case .string(let value)? = labels[key] {
+            return value
+        }
+        return nil
+    }
+
+    /// Every value of the label `key`: one element for a single value, the
+    /// elements of a list, nothing when the user does not have it.
+    public func labelValues(_ key: String) -> [String] {
+        switch labels[key] {
+        case .string(let value)?:
+            return [value]
+        case .array(let items)?:
+            return items.compactMap { item -> String? in
+                if case .string(let value) = item {
+                    return value
+                }
+                return nil
+            }
+        default:
+            return []
+        }
     }
 }
 

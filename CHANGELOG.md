@@ -41,6 +41,14 @@ locally (no Swift toolchain on the build machine); CI builds and tests it on Lin
 - **Breaking:** `GoogleRedirect` gains `.magicLink(token:region:)`; `parseGoogleRedirect` reads
   `fox_magic` before checking the state.
 - New dependency: [swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE).
+- **Breaking: labels are a string or a list of strings.** `FoxUser.labels` was
+  `[String: String]` and is now `[String: JSONValue]`, like `InvitationInfo.labels`: each value
+  is `.string` or an `.array` of `.string` (a label group with `selection: multiple` holds a
+  list). Before, a sign-in or a stored session whose user had a list-valued label failed to
+  decode. New typed reads: `user.label(_:)` and `user.labelValues(_:)`. Dictionary literals
+  (`labels: ["store": "kadikoy"]`, `[:]`) still compile; a `[String: String]` variable must be
+  converted (`labels.mapValues { .string($0) }`), and `user.labels["store"]` is now a
+  `JSONValue?`: use `user.label("store")`.
 
 ## 0.9.0 — 2026-12-04
 
