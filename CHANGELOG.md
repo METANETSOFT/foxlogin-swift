@@ -3,6 +3,14 @@
 Client parts of SDK contract 0.10 (Fox Login JS SDK 0.10). Pre-release. Not compiled or tested
 locally (no Swift toolchain on the build machine); CI builds and tests it on Linux and macOS.
 
+- Calls after sign-in go to the account's region: refresh, sign-out, profile, two-factor
+  setup, step-up, passkeys and SMS go to the host of the region the account lives in (the
+  user's `region`, else the token's `rgn`, else the `usr_<region>_` id), whichever host the
+  sign-in went to. Before, a stored session could keep the entry host (EU) for an account in
+  TR and those calls were refused (`401 invalid_token`; a refused refresh signed out), and
+  with a `baseURL` override an account of the entry region was sent to the public host. A
+  `409 wrong_region` on such a call is followed once and its host remembered. New
+  `accountHost()`: that host, for your own calls with the access token.
 - Sign-up in steps: `startSignUp(email:country:)` (region of the country, follows one
   `wrong_region`), `checkSignUpCode(email:code:)` and `completeSignUp(email:code:password:name:profile:)`.
 - Password reset by link: `startPasswordReset(email:redirectURL:)` returns the status

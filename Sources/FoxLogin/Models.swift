@@ -440,8 +440,12 @@ enum SignInResponsePayload: Decodable {
 
 /// What is actually persisted in `SessionStorage`.
 struct StoredSession: Codable, Sendable {
-    /// Host of the user's region: refresh, sign-out and profile calls go there.
+    /// A host a region named for this account with `409 wrong_region`
+    /// (`hostRegion` is set then). Without `hostRegion` it is the host the
+    /// sign-in went to, kept by older versions and not used: calls after
+    /// sign-in go to the host of the account's region.
     let host: String?
+    var hostRegion: String? = nil
     let user: FoxUser
     let refreshToken: String
     let accessToken: String
@@ -452,6 +456,7 @@ struct StoredSession: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case host
+        case hostRegion = "host_region"
         case user
         case refreshToken = "refresh_token"
         case accessToken = "access_token"

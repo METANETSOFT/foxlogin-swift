@@ -77,7 +77,7 @@ instance across your app without extra locking.
 You never pick a region. Each user is stored in the region of the country they choose at
 sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
 place: sign-up to the country's region, sign-in and codes to the region that has the address,
-session calls (refresh, sign-out, 2FA, profile) to the user's region, and the Google code to
+every call after sign-in (refresh, sign-out, profile, 2FA, step-up, passkeys, SMS) to the region the account lives in (`accountHost()` names its host), and the Google code to
 the region in the return URL (`fox_region`). Your code is the same for every user.
 
 ```swift

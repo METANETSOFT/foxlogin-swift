@@ -238,11 +238,97 @@ public actor FoxLoginClient {
         return host
     }
 
-    /// Host of the signed-in user's region (refresh, sign-out, profile).
+    /// Host of the region the signed-in account lives in: every call after
+    /// sign-in (refresh, sign-out, profile, MFA, step-up, passkeys, SMS)
+    /// goes there, whichever host the sign-in went to. The entry host when
+    /// signed out.
     private func sessionHost() async -> String {
+        await ensureLoaded()
         guard let current = session else { return entryHost }
-        if let host = current.host { return host }
-        return await hostOf(current.user.region)
+        if let host = current.host, current.hostRegion != nil { return host }
+        guard let region = Self.accountRegion(current) else { return current.host ?? entryHost }
+        if let override = hostOverrides[region] { return override }
+        // The entry region's host is `baseURL` (tests and self-hosting may override it).
+        if region == entryRegion { return entryHost }
+        return await hostOf(region)
+    }
+
+    /// The host of the region the signed-in user's account lives in (the
+    /// entry host when signed out). For your own calls to the end-user API
+    /// with `getToken()`.
+    public func accountHost() async -> String {
+        await sessionHost()
+    }
+
+    /// The region of the publishable key (`EU` for `pk_live_eu_…`); empty
+    /// when the key does not name one.
+    private nonisolated var entryRegion: String {
+        Self.twoLetterRegion(after: "pk_live_", in: publishableKey)
+            ?? Self.twoLetterRegion(after: "pk_test_", in: publishableKey)
+            ?? ""
+    }
+
+    /// `pk_live_eu_…` with prefix `pk_live_` → `EU`; `nil` when it does not match.
+    private nonisolated static func twoLetterRegion(after prefix: String, in value: String) -> String? {
+        guard value.hasPrefix(prefix) else { return nil }
+        let rest = value.dropFirst(prefix.count)
+        guard rest.count > 3 else { return nil }
+        let region = rest.prefix(2)
+        let separator = rest.index(rest.startIndex, offsetBy: 2)
+        guard rest[separator] == "_",
+              region.allSatisfy({ $0.isASCII && $0.isLowercase && $0.isLetter }) else { return nil }
+        return region.uppercased()
+    }
+
+    /// The region the signed-in account lives in: the user's `region`, else
+    /// the `rgn` claim of the access token, else the region in the user id
+    /// (`usr_tr_…`). `nil` when none names one.
+    nonisolated static func accountRegion(_ session: StoredSession) -> String? {
+        let fromUser = session.user.region.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromUser.isEmpty { return fromUser.uppercased() }
+        if let rgn = rgnOfToken(session.accessToken) { return rgn }
+        return twoLetterRegion(after: "usr_", in: session.user.id)
+    }
+
+    /// The `rgn` claim of a JWT (read, not verified); `nil` when it has none.
+    nonisolated static func rgnOfToken(_ token: String) -> String? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        var b64 = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rgn = claims["rgn"] as? String,
+              !rgn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return rgn.uppercased()
+    }
+
+    /// A call after sign-in at the account's host; follows one
+    /// `409 wrong_region` and remembers the host it names.
+    private func atAccountHost(_ method: String, _ path: String, bearer: String?, body: Data?) async throws -> Data {
+        do {
+            let host = await sessionHost()
+            return try await request(method, path, host: host, bearer: bearer, body: body)
+        } catch let error as FoxLoginError {
+            guard let next = wrongRegionHost(error) else { throw error }
+            if let current = session {
+                let region = (error.details["region"]?.stringValue ?? "").uppercased()
+                let stored = StoredSession(
+                    host: next,
+                    hostRegion: region.isEmpty ? "?" : region,
+                    user: current.user,
+                    refreshToken: current.refreshToken,
+                    accessToken: current.accessToken,
+                    expiresAtMillis: current.expiresAtMillis,
+                    sessionId: current.sessionId
+                )
+                session = stored
+                if let data = try? encoder.encode(stored) {
+                    try? await storage.set(storageKey, value: String(decoding: data, as: UTF8.self))
+                }
+            }
+            return try await request(method, path, host: next, bearer: bearer, body: body)
+        }
     }
 
     // MARK: - Sign-up and sign-in
@@ -547,8 +633,7 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
-        let host = await sessionHost()
-        return try await request("POST", path, host: host, bearer: token, body: body)
+        return try await atAccountHost("POST", path, bearer: token, body: body)
     }
 
     // MARK: - SMS sign-in
@@ -649,10 +734,9 @@ public actor FoxLoginClient {
         await ensureLoaded()
         guard let current = session else { return nil }
         do {
-            let host = await sessionHost()
-            let data = try await send("/v1/client/token", body: RefreshRequest(refreshToken: current.refreshToken), host: host)
+            let data = try await atAccountHost("POST", "/v1/client/token", bearer: nil, body: encode(RefreshRequest(refreshToken: current.refreshToken)))
             let tokens = try decoder.decode(TokenPair.self, from: data)
-            try await save(user: current.user, tokens: tokens, host: host)
+            try await save(user: current.user, tokens: tokens)
             return tokens.accessToken
         } catch let error as FoxLoginError where error.status == 401 {
             await clear()
@@ -665,8 +749,7 @@ public actor FoxLoginClient {
     /// signed in.
     public func getProfile() async throws -> FoxUser {
         let token = try await requireToken()
-        let host = await sessionHost()
-        let data = try await request("GET", "/v1/client/profile", host: host, bearer: token)
+        let data = try await atAccountHost("GET", "/v1/client/profile", bearer: token, body: nil)
         let user = try decoder.decode(FoxUser.self, from: data)
         try await updateStoredUser(user)
         return user
@@ -693,8 +776,7 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
-        let host = await sessionHost()
-        let data = try await request("PATCH", "/v1/client/profile", host: host, bearer: token, body: body)
+        let data = try await atAccountHost("PATCH", "/v1/client/profile", bearer: token, body: body)
         let user = try decoder.decode(FoxUser.self, from: data)
         try await updateStoredUser(user)
         return user
@@ -711,6 +793,7 @@ public actor FoxLoginClient {
         guard let current = session else { return }
         let stored = StoredSession(
             host: current.host,
+            hostRegion: current.hostRegion,
             user: user,
             refreshToken: current.refreshToken,
             accessToken: current.accessToken,
@@ -731,8 +814,10 @@ public actor FoxLoginClient {
     }
 
     private func save(user: FoxUser, tokens: TokenPair, host: String? = nil) async throws {
+        // A new sign-in (host given) drops a host learned from wrong_region.
         let stored = StoredSession(
             host: host ?? session?.host,
+            hostRegion: host == nil ? session?.hostRegion : nil,
             user: user,
             refreshToken: tokens.refreshToken,
             accessToken: tokens.accessToken,
@@ -799,8 +884,7 @@ public actor FoxLoginClient {
     /// session's host. Throws `signed_out` (401) when nobody is signed in.
     private func authed(_ method: String, _ path: String, body: Data? = nil) async throws -> Data {
         let token = try await requireToken()
-        let host = await sessionHost()
-        return try await request(method, path, host: host, bearer: token, body: body)
+        return try await atAccountHost(method, path, bearer: token, body: body)
     }
 
     private func encode<Body: Encodable>(_ body: Body) throws -> Data {
@@ -912,6 +996,7 @@ public actor FoxLoginClient {
             let sid = r.sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? current.sessionId
             let stored = StoredSession(
                 host: current.host,
+                hostRegion: current.hostRegion,
                 user: current.user,
                 refreshToken: current.refreshToken,
                 accessToken: accessToken,
