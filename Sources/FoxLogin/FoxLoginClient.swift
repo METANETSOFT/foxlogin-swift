@@ -41,6 +41,11 @@ public actor FoxLoginClient {
     private let encoder: JSONEncoder
     /// Region (upper-cased) → host, from the `regionHosts` option.
     private let hostOverrides: [String: String]
+    /// Whether `baseURL` was passed (then it is the entry host whatever the
+    /// discovery document says).
+    private let explicitBaseURL: Bool
+    /// The discovery document: hosts and paths (SDK contract 0.11).
+    let discovery: Discovery
 
     private var session: StoredSession?
     private var loadTask: Task<Void, Never>?
@@ -60,14 +65,26 @@ public actor FoxLoginClient {
     /// "TR": URL(string: "http://localhost:8082")!]`. `storage` defaults to
     /// an in-memory `MemorySessionStorage`. `transport` is injectable for
     /// tests (see `FoxLoginTransport`).
+    ///
+    /// Hosts and paths come from the discovery document
+    /// (`/.well-known/foxlogin-configuration`), fetched on first use from
+    /// the entry host or from `discoveryURL`. A document is used only when
+    /// every host it names is `https` under `foxlogin.app`, an entry of
+    /// `allowedHosts` (`"auth.example.com"`, `"http://localhost"`), or the
+    /// host of `baseURL`, `discoveryURL` or a `regionHosts` value. `http` is
+    /// accepted only for `localhost` and `127.0.0.1`, and only when one of
+    /// those names it with `http`.
     public init(
         publishableKey: String,
         baseURL: URL? = nil,
         regionHosts: [String: URL] = [:],
         storage: SessionStorage = MemorySessionStorage(),
-        transport: FoxLoginTransport = URLSessionTransport()
+        transport: FoxLoginTransport = URLSessionTransport(),
+        discoveryURL: URL? = nil,
+        allowedHosts: [String] = []
     ) throws {
         self.publishableKey = publishableKey
+        self.explicitBaseURL = baseURL != nil
         if let baseURL {
             self.baseURL = Self.stripTrailingSlash(baseURL)
         } else {
@@ -82,6 +99,15 @@ public actor FoxLoginClient {
             overrides[region.uppercased()] = Self.stripTrailingSlash(url).absoluteString
         }
         self.hostOverrides = overrides
+        var explicit = overrides.map(\.value)
+        if let baseURL { explicit.append(baseURL.absoluteString) }
+        if let discoveryURL { explicit.append(discoveryURL.absoluteString) }
+        self.discovery = Discovery(
+            documentURL: Discovery.documentURL(for: discoveryURL ?? self.baseURL),
+            transport: transport,
+            storage: storage,
+            policy: HostPolicy(allowed: allowedHosts, explicit: explicit)
+        )
         self.storage = storage
         self.transport = transport
         let prefixLength = min(24, publishableKey.count)
@@ -108,9 +134,14 @@ public actor FoxLoginClient {
         return string
     }
 
-    /// The entry host (`baseURL`) as a string.
+    /// The entry host: `baseURL` when it was passed, else the host the
+    /// discovery document gives the publishable key's region (`baseURL`
+    /// without a document).
     private nonisolated var entryHost: String {
-        baseURL.absoluteString
+        if !explicitBaseURL, let host = discovery.snapshot.value?.regions[entryRegion]?.host {
+            return host
+        }
+        return baseURL.absoluteString
     }
 
     private func load() async {
@@ -175,14 +206,28 @@ public actor FoxLoginClient {
 
     // MARK: - Regions
 
-    /// Host of a region: a `regionHosts` override, the application's map
-    /// (`AppConfig.regions`), or `https://<region>.auth.foxlogin.app`.
+    /// Host of a region: a `regionHosts` override, the discovery document,
+    /// the application's map (`AppConfig.regions`), or
+    /// `https://<region>.auth.foxlogin.app`.
     private func hostOf(_ region: String) async -> String {
         let r = region.uppercased()
         if let override = hostOverrides[r] { return override }
+        if let host = await discovery.current()?.regions[r]?.host { return host }
         let config = try? await getAppConfig()
         if let host = config?.regions?.hosts[r] { return Self.stripTrailingSlash(host) }
         return "https://\(r.lowercased()).auth.foxlogin.app"
+    }
+
+    /// Where a new account of `region` signs up: its host, or the entry host
+    /// when the discovery document lists the region with a status other than
+    /// `active` (no new sign-ins there; the entry region answers or names
+    /// the right one with `409 wrong_region`).
+    private func signUpHost(_ region: String) async -> String {
+        let r = region.uppercased()
+        if hostOverrides[r] == nil, let status = await discovery.current()?.regions[r]?.status, status != "active" {
+            return entryHost
+        }
+        return await hostOf(r)
     }
 
     /// Which region a country's users are stored in, e.g. `"TR"` for `"tr"`
@@ -206,7 +251,7 @@ public actor FoxLoginClient {
         if let known = emailHosts[key] { return known }
         let located: LocateResponse
         do {
-            let data = try await send("/v1/client/locate", body: EmailRequest(email: email))
+            let data = try await send("client.locate", body: EmailRequest(email: email))
             located = try decoder.decode(LocateResponse.self, from: data)
         } catch let error as FoxLoginError where error.code == "rate_limited" || error.code == "invalid_publishable_key" {
             throw error
@@ -226,7 +271,7 @@ public actor FoxLoginClient {
         if let known = emailHosts[key] { return known }
         let located: LocateResponse
         do {
-            let data = try await send("/v1/client/locate", body: PhoneRequest(phone: phone))
+            let data = try await send("client.locate", body: PhoneRequest(phone: phone))
             located = try decoder.decode(LocateResponse.self, from: data)
         } catch let error as FoxLoginError where error.code == "rate_limited" || error.code == "invalid_publishable_key" {
             throw error
@@ -244,6 +289,7 @@ public actor FoxLoginClient {
     /// signed out.
     private func sessionHost() async -> String {
         await ensureLoaded()
+        _ = await discovery.current()
         guard let current = session else { return entryHost }
         if let host = current.host, current.hostRegion != nil { return host }
         guard let region = Self.accountRegion(current) else { return current.host ?? entryHost }
@@ -305,10 +351,16 @@ public actor FoxLoginClient {
 
     /// A call after sign-in at the account's host; follows one
     /// `409 wrong_region` and remembers the host it names.
-    private func atAccountHost(_ method: String, _ path: String, bearer: String?, body: Data?) async throws -> Data {
+    private func atAccountHost(
+        _ op: String,
+        params: [String: String] = [:],
+        query: [(String, String)] = [],
+        bearer: String?,
+        body: Data?
+    ) async throws -> Data {
         do {
             let host = await sessionHost()
-            return try await request(method, path, host: host, bearer: bearer, body: body)
+            return try await call(op, params: params, query: query, host: host, bearer: bearer, body: body)
         } catch let error as FoxLoginError {
             guard let next = wrongRegionHost(error) else { throw error }
             if let current = session {
@@ -327,7 +379,7 @@ public actor FoxLoginClient {
                     try? await storage.set(storageKey, value: String(decoding: data, as: UTF8.self))
                 }
             }
-            return try await request(method, path, host: next, bearer: bearer, body: body)
+            return try await call(op, params: params, query: query, host: next, bearer: bearer, body: body)
         }
     }
 
@@ -356,13 +408,13 @@ public actor FoxLoginClient {
         let body = SignUpRequest(email: email, password: password, country: country, name: name, profile: profile)
         // The user is stored in their country's region: send the sign-up to that region's host.
         let region = await regionForCountry(country)
-        var host = await hostOf(region)
+        var host = await signUpHost(region)
         do {
-            _ = try await send("/v1/client/sign_up", body: body, host: host)
+            _ = try await send("client.sign_up", body: body, host: host)
         } catch let error as FoxLoginError where error.code == "wrong_region" && error.details["host"]?.stringValue != nil {
             let answered = (error.details["region"]?.stringValue ?? "").uppercased()
             host = hostOverrides[answered] ?? Self.stripTrailingSlash(error.details["host"]?.stringValue ?? entryHost)
-            _ = try await send("/v1/client/sign_up", body: body, host: host)
+            _ = try await send("client.sign_up", body: body, host: host)
         }
         emailHosts[email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = host
     }
@@ -386,7 +438,7 @@ public actor FoxLoginClient {
     }
 
     private func fetchAppConfig() async throws -> AppConfig {
-        let data = try await get("/v1/client/app")
+        let data = try await get("client.app")
         do {
             return try decoder.decode(AppConfig.self, from: data)
         } catch {
@@ -404,7 +456,7 @@ public actor FoxLoginClient {
     /// if !ip.signUpAllowed { /* "Sign-up is not available in your country." */ }
     /// ```
     public func checkIp() async throws -> IpCheck {
-        let data = try await get("/v1/client/ip")
+        let data = try await get("client.ip")
         return try decoder.decode(IpCheck.self, from: data)
     }
 
@@ -420,7 +472,7 @@ public actor FoxLoginClient {
     ///
     /// A malformed value throws `FoxLoginError` with code `invalid_field` (400).
     public func checkAvailability(field: AvailabilityField, value: String) async throws -> Availability {
-        let data = try await send("/v1/client/check", body: CheckRequest(field: field.rawValue, value: value))
+        let data = try await send("client.check", body: CheckRequest(field: field.rawValue, value: value))
         return try decoder.decode(Availability.self, from: data)
     }
 
@@ -457,7 +509,10 @@ public actor FoxLoginClient {
         ]
         if let state, !state.isEmpty { items.append(("state", state)) }
         if let country, !country.isEmpty { items.append(("country", country)) }
-        return Self.url(baseURL.absoluteString + "/v1/oauth/\(provider)/start", query: items)
+        let operation = provider == "google" ? "oauth.google.start" : "oauth.start"
+        let path = (try? Discovery.fill(discovery.operation(operation)?.path ?? "/v1/oauth/{provider}/start", params: ["provider": provider]))
+            ?? "/v1/oauth/\(Self.pathSegment(provider))/start"
+        return Self.url(entryHost + path, query: items)
     }
 
     /// `base` with a query encoded like URLSearchParams. URLComponents
@@ -482,9 +537,9 @@ public actor FoxLoginClient {
     /// Resolves to `.signedIn` or `.mfaRequired`, like `signIn`.
     @discardableResult
     public func exchangeGoogleCode(_ code: String, region: String? = nil) async throws -> SignInResult {
-        var host = entryHost
+        var host = await resolvedEntryHost()
         if let region, !region.isEmpty { host = await hostOf(region) }
-        return try await completeSignIn("/v1/client/oauth/token", body: GoogleCodeRequest(code: code), host: host)
+        return try await completeSignIn("client.oauth.token", body: GoogleCodeRequest(code: code), host: host)
     }
 
     /// New Google user (`.countryRequired` / `.profileRequired`): creates
@@ -497,7 +552,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func completeGoogleSignUp(ticket: String, country: String? = nil, profile: [String: JSONValue]? = nil) async throws -> SignInResult {
         try Self.checkProfilePhone(profile)
-        return try await completeSignIn("/v1/client/oauth/complete", body: GoogleCompleteRequest(ticket: ticket, country: country, profile: profile))
+        return try await completeSignIn("client.oauth.complete", body: GoogleCompleteRequest(ticket: ticket, country: country, profile: profile))
     }
 
     private static func invalidPhoneError() -> FoxLoginError {
@@ -520,9 +575,10 @@ public actor FoxLoginClient {
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session
     /// (`.signedIn`) or, when the account has two-factor authentication on,
     /// returns the MFA token without storing anything (`.mfaRequired`).
-    private func completeSignIn<Body: Encodable>(_ path: String, body: Body, host: String? = nil) async throws -> SignInResult {
-        let usedHost = host ?? entryHost
-        let data = try await send(path, body: body, host: usedHost)
+    private func completeSignIn<Body: Encodable>(_ op: String, body: Body, host: String? = nil) async throws -> SignInResult {
+        let usedHost: String
+        if let host { usedHost = host } else { usedHost = await resolvedEntryHost() }
+        let data = try await send(op, body: body, host: usedHost)
         let payload = try decoder.decode(SignInResponsePayload.self, from: data)
         switch payload {
         case .mfaRequired(let mfaToken, let factors):
@@ -549,7 +605,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func verifySignUp(email: String, code: String) async throws -> SignInResult {
         let host = try await hostForEmail(email)
-        return try await completeSignIn("/v1/client/sign_up/verify", body: VerifySignUpRequest(email: email, code: code), host: host)
+        return try await completeSignIn("client.sign_up.verify", body: VerifySignUpRequest(email: email, code: code), host: host)
     }
 
     /// Authenticates a user. Resolves to `.signedIn` (the session is stored)
@@ -558,7 +614,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func signIn(email: String, password: String) async throws -> SignInResult {
         let host = try await hostForEmail(email)
-        return try await completeSignIn("/v1/client/sign_in", body: SignInRequest(email: email, password: password), host: host)
+        return try await completeSignIn("client.sign_in", body: SignInRequest(email: email, password: password), host: host)
     }
 
     /// Finishes a sign-in that returned `.mfaRequired`: a 6-digit TOTP code
@@ -569,7 +625,7 @@ public actor FoxLoginClient {
     public func verifyMfa(mfaToken: String, code: String, factor: String? = nil) async throws -> FoxUser {
         let host = mfaHosts[mfaToken] ?? entryHost
         let body = VerifyMfaRequest(mfaToken: mfaToken, code: code, factor: (factor?.isEmpty ?? true) ? nil : factor)
-        let data = try await send("/v1/client/sign_in/mfa", body: body, host: host)
+        let data = try await send("client.sign_in.mfa", body: body, host: host)
         let payload = try decoder.decode(SessionPayload.self, from: data)
         mfaHosts.removeValue(forKey: mfaToken)
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
@@ -583,7 +639,7 @@ public actor FoxLoginClient {
     /// `.mfaSetupRequired` during a sign-in in an application that requires
     /// 2FA. Not active until `enableTotp(code:mfaToken:)`.
     public func setupTotp(mfaToken: String? = nil) async throws -> TotpSetup {
-        let data = try await mfaCall("/v1/client/mfa/totp/setup", code: nil, mfaToken: mfaToken)
+        let data = try await mfaCall("client.mfa.totp.setup", code: nil, mfaToken: mfaToken)
         let r = try decoder.decode(TotpSetupResponse.self, from: data)
         return TotpSetup(secret: r.secret, otpauthURL: r.otpauthURL)
     }
@@ -594,7 +650,7 @@ public actor FoxLoginClient {
     /// too: the session is stored and `user` is the signed-in user.
     @discardableResult
     public func enableTotp(code: String, mfaToken: String? = nil) async throws -> TotpEnabled {
-        let data = try await mfaCall("/v1/client/mfa/totp/enable", code: code, mfaToken: mfaToken)
+        let data = try await mfaCall("client.mfa.totp.enable", code: code, mfaToken: mfaToken)
         let r = try decoder.decode(TotpEnableResponse.self, from: data)
         var user: FoxUser?
         if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
@@ -617,14 +673,14 @@ public actor FoxLoginClient {
     /// Turns 2FA off for the signed-in user; needs a current code (or a
     /// recovery code). Throws `signed_out` (401) when nobody is signed in.
     public func disableTotp(code: String) async throws {
-        _ = try await mfaCall("/v1/client/mfa/totp/disable", code: code, mfaToken: nil)
+        _ = try await mfaCall("client.mfa.totp.disable", code: code, mfaToken: nil)
     }
 
     /// A 2FA call with the access token, or (during a sign-in) with the
     /// setup `mfaToken` in the body, sent to the host that issued it.
-    private func mfaCall(_ path: String, code: String?, mfaToken: String?) async throws -> Data {
+    private func mfaCall(_ op: String, code: String?, mfaToken: String?) async throws -> Data {
         if let mfaToken {
-            return try await send(path, body: MfaCallRequest(code: code, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+            return try await send(op, body: MfaCallRequest(code: code, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
         }
         let token = try await requireToken()
         let body: Data
@@ -633,7 +689,7 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
-        return try await atAccountHost("POST", path, bearer: token, body: body)
+        return try await atAccountHost(op, bearer: token, body: body)
     }
 
     // MARK: - SMS sign-in
@@ -647,7 +703,7 @@ public actor FoxLoginClient {
     public func sendSmsCode(phone: String) async throws {
         guard let normalized = normalizePhone(phone) else { throw Self.invalidPhoneError() }
         let host = try await hostForPhone(normalized)
-        _ = try await send("/v1/client/sign_in/sms", body: PhoneRequest(phone: normalized), host: host)
+        _ = try await send("client.sign_in.sms", body: PhoneRequest(phone: normalized), host: host)
     }
 
     /// SMS sign-in, step 2: the code from the SMS signs the user in.
@@ -657,14 +713,14 @@ public actor FoxLoginClient {
     public func signInWithSms(phone: String, code: String) async throws -> SignInResult {
         let normalized = normalizePhone(phone) ?? phone
         let host = try await hostForPhone(normalized)
-        return try await completeSignIn("/v1/client/sign_in/sms/verify", body: SmsVerifyRequest(phone: normalized, code: code), host: host)
+        return try await completeSignIn("client.sign_in.sms.verify", body: SmsVerifyRequest(phone: normalized, code: code), host: host)
     }
 
     /// Emails a one-time sign-in code. Always resolves, also when the
     /// address has no account.
     public func sendSignInCode(email: String) async throws {
         let host = try await hostForEmail(email)
-        _ = try await send("/v1/client/sign_in/email_code", body: EmailRequest(email: email), host: host)
+        _ = try await send("client.sign_in.email_code", body: EmailRequest(email: email), host: host)
     }
 
     /// Signs in with the code emailed by `sendSignInCode` (passwordless).
@@ -672,7 +728,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func signInWithCode(email: String, code: String) async throws -> SignInResult {
         let host = try await hostForEmail(email)
-        return try await completeSignIn("/v1/client/sign_in/email_code/verify", body: SignInWithCodeRequest(email: email, code: code), host: host)
+        return try await completeSignIn("client.sign_in.email_code.verify", body: SignInWithCodeRequest(email: email, code: code), host: host)
     }
 
     /// Emails a password reset code, or — when the application's
@@ -686,7 +742,7 @@ public actor FoxLoginClient {
     public func startPasswordReset(email: String, redirectURL: String? = nil) async throws -> String {
         let host = try await hostForEmail(email)
         let url = (redirectURL?.isEmpty ?? true) ? nil : redirectURL
-        return try await status("/v1/client/password_reset", body: PasswordResetRequest(email: email, redirectURL: url), host: host, fallback: "code_sent")
+        return try await status("client.password_reset", body: PasswordResetRequest(email: email, redirectURL: url), host: host, fallback: "code_sent")
     }
 
     /// Sets a new password with the code emailed by `startPasswordReset`,
@@ -696,7 +752,7 @@ public actor FoxLoginClient {
     public func confirmPasswordReset(email: String, code: String, password: String) async throws -> SignInResult {
         let host = try await hostForEmail(email)
         return try await completeSignIn(
-            "/v1/client/password_reset/confirm",
+            "client.password_reset.confirm",
             body: ConfirmPasswordResetRequest(email: email, code: code, password: password),
             host: host
         )
@@ -734,7 +790,7 @@ public actor FoxLoginClient {
         await ensureLoaded()
         guard let current = session else { return nil }
         do {
-            let data = try await atAccountHost("POST", "/v1/client/token", bearer: nil, body: encode(RefreshRequest(refreshToken: current.refreshToken)))
+            let data = try await atAccountHost("client.token.refresh", bearer: nil, body: encode(RefreshRequest(refreshToken: current.refreshToken)))
             let tokens = try decoder.decode(TokenPair.self, from: data)
             try await save(user: current.user, tokens: tokens)
             return tokens.accessToken
@@ -749,7 +805,7 @@ public actor FoxLoginClient {
     /// signed in.
     public func getProfile() async throws -> FoxUser {
         let token = try await requireToken()
-        let data = try await atAccountHost("GET", "/v1/client/profile", bearer: token, body: nil)
+        let data = try await atAccountHost("client.profile.get", bearer: token, body: nil)
         let user = try decoder.decode(FoxUser.self, from: data)
         try await updateStoredUser(user)
         return user
@@ -776,7 +832,7 @@ public actor FoxLoginClient {
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
-        let data = try await atAccountHost("PATCH", "/v1/client/profile", bearer: token, body: body)
+        let data = try await atAccountHost("client.profile.update", bearer: token, body: body)
         let user = try decoder.decode(FoxUser.self, from: data)
         try await updateStoredUser(user)
         return user
@@ -810,7 +866,7 @@ public actor FoxLoginClient {
         let host = await sessionHost()
         await clear()
         guard let current else { return }
-        _ = try? await send("/v1/client/sign_out", body: SignOutRequest(refreshToken: current.refreshToken), host: host)
+        _ = try? await send("client.sign_out", body: SignOutRequest(refreshToken: current.refreshToken), host: host)
     }
 
     private func save(user: FoxUser, tokens: TokenPair, host: String? = nil) async throws {
@@ -849,8 +905,8 @@ public actor FoxLoginClient {
     // MARK: - Contract 0.10 helpers
 
     /// Posts and reads `{"status": …}`; `fallback` when the body has none.
-    private func status<Body: Encodable>(_ path: String, body: Body, host: String, fallback: String) async throws -> String {
-        let data = try await send(path, body: body, host: host)
+    private func status<Body: Encodable>(_ op: String, body: Body, host: String, fallback: String) async throws -> String {
+        let data = try await send(op, body: body, host: host)
         return Self.statusOf(data, fallback: fallback)
     }
 
@@ -882,9 +938,9 @@ public actor FoxLoginClient {
 
     /// A call with the publishable key and the user's access token, at the
     /// session's host. Throws `signed_out` (401) when nobody is signed in.
-    private func authed(_ method: String, _ path: String, body: Data? = nil) async throws -> Data {
+    private func authed(_ op: String, params: [String: String] = [:], body: Data? = nil) async throws -> Data {
         let token = try await requireToken()
-        return try await atAccountHost(method, path, bearer: token, body: body)
+        return try await atAccountHost(op, params: params, bearer: token, body: body)
     }
 
     private func encode<Body: Encodable>(_ body: Body) throws -> Data {
@@ -914,14 +970,14 @@ public actor FoxLoginClient {
         }
         let body = StartSignUpRequest(email: email, country: country)
         let region = await regionForCountry(country)
-        var host = await hostOf(region)
+        var host = await signUpHost(region)
         let result: String
         do {
-            result = try await status("/v1/client/sign_up/start", body: body, host: host, fallback: "verification_sent")
+            result = try await status("client.sign_up.start", body: body, host: host, fallback: "verification_sent")
         } catch let error as FoxLoginError {
             guard let other = wrongRegionHost(error) else { throw error }
             host = other
-            result = try await status("/v1/client/sign_up/start", body: body, host: host, fallback: "verification_sent")
+            result = try await status("client.sign_up.start", body: body, host: host, fallback: "verification_sent")
         }
         emailHosts[email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = host
         return result
@@ -932,7 +988,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func checkSignUpCode(email: String, code: String) async throws -> String {
         let host = try await hostForEmail(email)
-        return try await status("/v1/client/sign_up/code", body: VerifySignUpRequest(email: email, code: code), host: host, fallback: "code_valid")
+        return try await status("client.sign_up.code", body: VerifySignUpRequest(email: email, code: code), host: host, fallback: "code_valid")
     }
 
     /// Step 3: creates the account and signs in. Resolves like `signIn`. A
@@ -949,7 +1005,7 @@ public actor FoxLoginClient {
         try Self.checkProfilePhone(profile)
         let host = try await hostForEmail(email)
         let body = CompleteSignUpRequest(email: email, code: code, password: password, name: name, profile: profile)
-        return try await completeSignIn("/v1/client/sign_up/complete", body: body, host: host)
+        return try await completeSignIn("client.sign_up.complete", body: body, host: host)
     }
 
     // MARK: - Password reset by link
@@ -959,7 +1015,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func checkPasswordResetLink(token: String) async throws -> String {
         let host = await hostOfToken(token, prefix: "prt")
-        return try await status("/v1/client/password_reset/link/check", body: TokenRequest(token: token), host: host, fallback: "valid")
+        return try await status("client.password_reset.link.check", body: TokenRequest(token: token), host: host, fallback: "valid")
     }
 
     /// Sets the new password with the token from a reset link, ends the
@@ -967,7 +1023,7 @@ public actor FoxLoginClient {
     @discardableResult
     public func confirmPasswordResetLink(token: String, password: String) async throws -> SignInResult {
         let host = await hostOfToken(token, prefix: "prt")
-        return try await completeSignIn("/v1/client/password_reset/link/confirm", body: TokenPasswordRequest(token: token, password: password), host: host)
+        return try await completeSignIn("client.password_reset.link.confirm", body: TokenPasswordRequest(token: token, password: password), host: host)
     }
 
     // MARK: - Step-up
@@ -990,7 +1046,7 @@ public actor FoxLoginClient {
             )
         }
         let body = try encode(StepUpRequest(password: hasPassword ? password : nil, code: hasCode ? code : nil))
-        let data = try await authed("POST", "/v1/client/step_up", body: body)
+        let data = try await authed("client.step_up", body: body)
         let r = try decoder.decode(StepUpResponse.self, from: data)
         if let current = session, let accessToken = r.accessToken, !accessToken.isEmpty {
             let sid = r.sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? current.sessionId
@@ -1017,10 +1073,10 @@ public actor FoxLoginClient {
         let host = await hostOfToken(token, prefix: "fit")
         let data: Data
         do {
-            data = try await send("/v1/client/invitations/lookup", body: TokenRequest(token: token), host: host)
+            data = try await send("client.invitations.lookup", body: TokenRequest(token: token), host: host)
         } catch let error as FoxLoginError {
             guard let other = wrongRegionHost(error) else { throw error }
-            data = try await send("/v1/client/invitations/lookup", body: TokenRequest(token: token), host: other)
+            data = try await send("client.invitations.lookup", body: TokenRequest(token: token), host: other)
         }
         return try decoder.decode(InvitationInfo.self, from: data)
     }
@@ -1040,10 +1096,10 @@ public actor FoxLoginClient {
         let body = AcceptInvitationRequest(token: token, password: password, name: name, profile: profile)
         let host = await hostOfToken(token, prefix: "fit")
         do {
-            return try await completeSignIn("/v1/client/invitations/accept", body: body, host: host)
+            return try await completeSignIn("client.invitations.accept", body: body, host: host)
         } catch let error as FoxLoginError {
             guard let other = wrongRegionHost(error) else { throw error }
-            return try await completeSignIn("/v1/client/invitations/accept", body: body, host: other)
+            return try await completeSignIn("client.invitations.accept", body: body, host: other)
         }
     }
 
@@ -1056,16 +1112,16 @@ public actor FoxLoginClient {
     @discardableResult
     public func sendMagicLink(email: String, redirectURI: String) async throws -> String {
         let host = try await hostForEmail(email)
-        return try await status("/v1/client/sign_in/magic_link", body: MagicLinkRequest(email: email, redirectURI: redirectURI), host: host, fallback: "link_sent")
+        return try await status("client.sign_in.magic_link", body: MagicLinkRequest(email: email, redirectURI: redirectURI), host: host, fallback: "link_sent")
     }
 
     /// Signs in with the `fox_magic` token of a sign-in link, at the host of
     /// its `fox_region`. Resolves like `signIn`.
     @discardableResult
     public func signInWithMagicLink(token: String, region: String? = nil) async throws -> SignInResult {
-        var host = entryHost
+        var host = await resolvedEntryHost()
         if let region, !region.isEmpty { host = await hostOf(region) }
-        return try await completeSignIn("/v1/client/sign_in/magic_link/verify", body: TokenRequest(token: token), host: host)
+        return try await completeSignIn("client.sign_in.magic_link.verify", body: TokenRequest(token: token), host: host)
     }
 
     /// Reads the URL a social sign-in or an emailed sign-in link returned to
@@ -1108,7 +1164,7 @@ public actor FoxLoginClient {
     /// `verifyMfa(mfaToken:code:factor: "sms")`. Returns `code_sent`.
     @discardableResult
     public func sendMfaSmsCode(mfaToken: String) async throws -> String {
-        try await status("/v1/client/sign_in/mfa/sms", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost, fallback: "code_sent")
+        try await status("client.sign_in.mfa.sms", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost, fallback: "code_sent")
     }
 
     /// Starts SMS two-factor: texts a code to `phone`. For the signed-in
@@ -1120,10 +1176,10 @@ public actor FoxLoginClient {
         guard let normalized = normalizePhone(phone) else { throw Self.invalidPhoneError() }
         let data: Data
         if let mfaToken {
-            data = try await send("/v1/client/mfa/sms/setup", body: SmsSetupRequest(phone: normalized, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+            data = try await send("client.mfa.sms.setup", body: SmsSetupRequest(phone: normalized, mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
         } else {
             let body = try encode(SmsSetupRequest(phone: normalized, mfaToken: nil))
-            data = try await authed("POST", "/v1/client/mfa/sms/setup", body: body)
+            data = try await authed("client.mfa.sms.setup", body: body)
         }
         return Self.statusOf(data, fallback: "code_sent")
     }
@@ -1133,7 +1189,7 @@ public actor FoxLoginClient {
     /// signed-in user.
     @discardableResult
     public func enableSmsMfa(code: String, mfaToken: String? = nil) async throws -> SmsMfaEnabled {
-        let data = try await mfaCall("/v1/client/mfa/sms/enable", code: code, mfaToken: mfaToken)
+        let data = try await mfaCall("client.mfa.sms.enable", code: code, mfaToken: mfaToken)
         let r = try decoder.decode(SmsEnableResponse.self, from: data)
         var user: FoxUser?
         if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
@@ -1157,13 +1213,13 @@ public actor FoxLoginClient {
     /// `stepUp` or `removeSmsMfa`). Returns `code_sent`.
     @discardableResult
     public func sendSmsMfaCode() async throws -> String {
-        let data = try await mfaCall("/v1/client/mfa/sms/send", code: nil, mfaToken: nil)
+        let data = try await mfaCall("client.mfa.sms.send", code: nil, mfaToken: nil)
         return Self.statusOf(data, fallback: "code_sent")
     }
 
     /// Turns SMS two-factor off for the signed-in user; needs a current code.
     public func removeSmsMfa(code: String) async throws {
-        _ = try await mfaCall("/v1/client/mfa/sms/remove", code: code, mfaToken: nil)
+        _ = try await mfaCall("client.mfa.sms.remove", code: code, mfaToken: nil)
     }
 
     // MARK: - Passkeys
@@ -1174,7 +1230,7 @@ public actor FoxLoginClient {
 
     /// Starts adding a passkey for the signed-in user.
     public func startPasskeyRegistration() async throws -> PasskeyChallenge {
-        let data = try await authed("POST", "/v1/client/passkeys/register/start")
+        let data = try await authed("client.passkeys.register.start")
         return try decoder.decode(PasskeyChallenge.self, from: data)
     }
 
@@ -1183,13 +1239,13 @@ public actor FoxLoginClient {
     @discardableResult
     public func finishPasskeyRegistration(passkeyToken: String, credential: [String: JSONValue], name: String? = nil) async throws -> Passkey {
         let body = try encode(FinishPasskeyRegistrationRequest(passkeyToken: passkeyToken, credential: credential, name: (name?.isEmpty ?? true) ? nil : name))
-        let data = try await authed("POST", "/v1/client/passkeys/register/finish", body: body)
+        let data = try await authed("client.passkeys.register.finish", body: body)
         return try decoder.decode(Passkey.self, from: data)
     }
 
     /// The signed-in user's passkeys.
     public func listPasskeys() async throws -> [Passkey] {
-        let data = try await authed("GET", "/v1/client/passkeys")
+        let data = try await authed("client.passkeys.list")
         return try decoder.decode(PasskeyList.self, from: data).data
     }
 
@@ -1197,19 +1253,19 @@ public actor FoxLoginClient {
     @discardableResult
     public func renamePasskey(id: String, name: String) async throws -> Passkey {
         let body = try encode(RenamePasskeyRequest(name: name))
-        let data = try await authed("PATCH", "/v1/client/passkeys/\(Self.pathSegment(id))", body: body)
+        let data = try await authed("client.passkeys.update", params: ["passkey_id": id], body: body)
         return try decoder.decode(Passkey.self, from: data)
     }
 
     /// Deletes one of the signed-in user's passkeys.
     public func deletePasskey(id: String) async throws {
-        _ = try await authed("DELETE", "/v1/client/passkeys/\(Self.pathSegment(id))")
+        _ = try await authed("client.passkeys.delete", params: ["passkey_id": id])
     }
 
     /// Sign-in with a passkey, step 1: the challenge for the passkey prompt
     /// (no email needed).
     public func startPasskeySignIn() async throws -> PasskeyChallenge {
-        let data = try await request("POST", "/v1/client/sign_in/passkey")
+        let data = try await call("client.sign_in.passkey")
         return try decoder.decode(PasskeyChallenge.self, from: data)
     }
 
@@ -1217,13 +1273,13 @@ public actor FoxLoginClient {
     /// `signIn`.
     @discardableResult
     public func finishPasskeySignIn(passkeyToken: String, credential: [String: JSONValue]) async throws -> SignInResult {
-        try await completeSignIn("/v1/client/sign_in/passkey/verify", body: FinishPasskeyRequest(mfaToken: nil, passkeyToken: passkeyToken, credential: credential))
+        try await completeSignIn("client.sign_in.passkey.verify", body: FinishPasskeyRequest(mfaToken: nil, passkeyToken: passkeyToken, credential: credential))
     }
 
     /// During a sign-in that returned `.mfaRequired` with `passkey` in its
     /// factors: the challenge for the passkey prompt.
     public func startPasskeyMfa(mfaToken: String) async throws -> PasskeyChallenge {
-        let data = try await send("/v1/client/sign_in/mfa/passkey", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
+        let data = try await send("client.sign_in.mfa.passkey", body: MfaTokenRequest(mfaToken: mfaToken), host: mfaHosts[mfaToken] ?? entryHost)
         return try decoder.decode(PasskeyChallenge.self, from: data)
     }
 
@@ -1233,7 +1289,7 @@ public actor FoxLoginClient {
     public func finishPasskeyMfa(mfaToken: String, passkeyToken: String, credential: [String: JSONValue]) async throws -> FoxUser {
         let host = mfaHosts[mfaToken] ?? entryHost
         let body = FinishPasskeyRequest(mfaToken: mfaToken, passkeyToken: passkeyToken, credential: credential)
-        let data = try await send("/v1/client/sign_in/mfa/passkey/verify", body: body, host: host)
+        let data = try await send("client.sign_in.mfa.passkey.verify", body: body, host: host)
         let payload = try decoder.decode(SessionPayload.self, from: data)
         mfaHosts.removeValue(forKey: mfaToken)
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
@@ -1286,7 +1342,8 @@ public actor FoxLoginClient {
             ("code_challenge_method", "S256"),
         ]
         if let locale, !locale.isEmpty { items.append(("locale", locale)) }
-        return Self.url(baseURL.absoluteString + "/hosted/\(page)", query: items)
+        let operation = "hosted." + page.replacingOccurrences(of: "-", with: "_")
+        return Self.url(entryHost + (discovery.operation(operation)?.path ?? "/hosted/\(page)"), query: items)
     }
 
     /// Exchanges the one-time `code` of a hosted page for the session, at
@@ -1296,10 +1353,10 @@ public actor FoxLoginClient {
     /// `signIn`.
     @discardableResult
     public func exchangeHostedCode(code: String, codeVerifier: String, redirectURI: String, region: String? = nil) async throws -> SignInResult {
-        var host = entryHost
+        var host = await resolvedEntryHost()
         if let region, !region.isEmpty { host = await hostOf(region) }
         let body = HostedTokenRequest(code: code, codeVerifier: codeVerifier, redirectURI: redirectURI)
-        return try await completeSignIn("/v1/client/hosted/token", body: body, host: host)
+        return try await completeSignIn("client.hosted.token", body: body, host: host)
     }
 
     /// Call with the URL a hosted page returned to. Returns `nil` when the
@@ -1346,32 +1403,66 @@ public actor FoxLoginClient {
         if let state, !state.isEmpty { items.append(("state", state)) }
         if let locale, !locale.isEmpty { items.append(("locale", locale)) }
         let host = await sessionHost()
-        return Self.url(host + "/hosted/sign-out", query: items)
+        return Self.url(host + (discovery.operation("hosted.sign_out")?.path ?? "/hosted/sign-out"), query: items)
     }
 
     // MARK: - HTTP
 
     @discardableResult
-    private func send<Body: Encodable>(_ path: String, body: Body, host: String? = nil) async throws -> Data {
+    private func send<Body: Encodable>(_ op: String, params: [String: String] = [:], body: Body, host: String? = nil) async throws -> Data {
         let encoded: Data
         do {
             encoded = try encoder.encode(body)
         } catch {
             throw FoxLoginError(status: 0, code: "encode_error", message: "Could not encode request body: \(error)")
         }
-        return try await request("POST", path, host: host, body: encoded)
+        return try await call(op, params: params, host: host, body: encoded)
     }
 
-    private func get(_ path: String) async throws -> Data {
-        try await request("GET", path)
+    private func get(_ op: String) async throws -> Data {
+        try await call(op)
     }
 
-    private func request(_ method: String, _ path: String, host: String? = nil, bearer: String? = nil, body: Data? = nil) async throws -> Data {
-        guard let url = URL(string: (host ?? entryHost) + path) else {
-            throw FoxLoginError(status: 0, code: "invalid_url", message: "Could not build a URL for \(path)")
+    /// The entry host after the discovery document was read.
+    private func resolvedEntryHost() async -> String {
+        _ = await discovery.current()
+        return entryHost
+    }
+
+    /// The operation by name, from the discovery document (read first), else
+    /// the built-in table; `unknown_operation` when neither has it.
+    private func operation(_ name: String) async throws -> DiscoveryOperation {
+        _ = await discovery.current()
+        guard let op = discovery.operation(name) else {
+            throw FoxLoginError(status: 0, code: "unknown_operation", message: "Fox Login has no operation \(name).")
+        }
+        return op
+    }
+
+    /// Sends operation `op` (method and path from the discovery document) to
+    /// `host` (the entry host by default).
+    private func call(
+        _ op: String,
+        params: [String: String] = [:],
+        query: [(String, String)] = [],
+        host: String? = nil,
+        bearer: String? = nil,
+        body: Data? = nil
+    ) async throws -> Data {
+        let operation = try await operation(op)
+        let path = try Discovery.fill(operation.path, params: params)
+        let base = (host ?? entryHost) + path
+        let url: URL?
+        if query.isEmpty {
+            url = URL(string: base)
+        } else {
+            url = URLComponents(string: base).flatMap { _ in Self.url(base, query: query) }
+        }
+        guard let url else {
+            throw FoxLoginError(status: 0, code: "invalid_url", message: "Could not build a URL for \(op)")
         }
         var request = URLRequest(url: url)
-        request.httpMethod = method
+        request.httpMethod = operation.method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(publishableKey, forHTTPHeaderField: "X-Fox-Publishable-Key")
         if let bearer {
@@ -1382,6 +1473,85 @@ public actor FoxLoginClient {
             request.httpBody = body
         }
         return try await perform(request)
+    }
+
+    // MARK: - Any operation (discovery)
+
+    /// Sends any operation of the discovery document by its `operationId`
+    /// (`"client.sessions.list"`, `"client.sessions.revoke"`, …), with the
+    /// same headers, error type and region rules as the typed methods:
+    /// signed in, it goes to the account's region with the access token
+    /// (following one `409 wrong_region`); signed out, to the entry host.
+    /// Operations newer than this package work without an update.
+    ///
+    /// `params` fill the `{name}` placeholders of the path (percent-encoded),
+    /// `query` is appended to the URL, `body` is sent as JSON. Returns the
+    /// decoded JSON answer, `nil` for an empty one (204).
+    ///
+    /// Throws `unknown_operation` for a name neither the document nor this
+    /// SDK knows, `invalid_request` for a missing path parameter, and
+    /// `operation_not_callable` for an operation that is not an end-user API
+    /// call (`hosted` pages: use `operationURL`; `management`; `callback`).
+    ///
+    /// ```swift
+    /// let sessions = try await fox.request("client.sessions.list")
+    /// try await fox.request("client.sessions.revoke", params: ["session_id": id])
+    /// ```
+    @discardableResult
+    public func request(
+        _ operationId: String,
+        params: [String: String] = [:],
+        query: [String: String] = [:],
+        body: JSONValue? = nil
+    ) async throws -> JSONValue? {
+        let op = try await operation(operationId)
+        guard op.server == "region" else {
+            throw FoxLoginError(
+                status: 0,
+                code: "operation_not_callable",
+                message: op.server == "hosted"
+                    ? "\(operationId) is a page the browser opens: use operationURL."
+                    : "\(operationId) is not an end-user API call (\(op.server))."
+            )
+        }
+        let encoded = try body.map { try encode($0) }
+        let items = query.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        await ensureLoaded()
+        let data: Data
+        if session != nil, let token = try await getToken() {
+            data = try await atAccountHost(operationId, params: params, query: items, bearer: token, body: encoded)
+        } else {
+            data = try await call(operationId, params: params, query: items, body: encoded)
+        }
+        if data.isEmpty { return nil }
+        do {
+            return try decoder.decode(JSONValue.self, from: data)
+        } catch {
+            throw FoxLoginError(status: 0, code: "invalid_response", message: "Could not read the answer: \(error)")
+        }
+    }
+
+    /// The full URL of an operation (for `hosted` pages and sign-in starts
+    /// the browser opens): on the account's region host when signed in,
+    /// else on the entry host. `params` fill the path, `query` is appended.
+    public func operationURL(_ operationId: String, params: [String: String] = [:], query: [String: String] = [:]) async throws -> URL {
+        let op = try await operation(operationId)
+        guard op.server == "region" || op.server == "hosted" else {
+            throw FoxLoginError(status: 0, code: "operation_not_callable", message: "\(operationId) is not served by a region (\(op.server)).")
+        }
+        let path = try Discovery.fill(op.path, params: params)
+        let host = await sessionHost()
+        let items = query.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        if items.isEmpty, let url = URL(string: host + path) { return url }
+        return Self.url(host + path, query: items)
+    }
+
+    /// Fetches the discovery document now (normally it is read on first use
+    /// and revalidated in the background after its `max-age`). Returns the
+    /// document in use afterwards; `nil` means the built-in defaults.
+    @discardableResult
+    public func refreshDiscovery() async -> DiscoveryDocument? {
+        await discovery.refresh()
     }
 
     private func perform(_ request: URLRequest) async throws -> Data {
