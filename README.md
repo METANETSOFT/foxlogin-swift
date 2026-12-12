@@ -13,8 +13,10 @@ Swift Package Manager:
 ```
 
 `from:` does not pick pre-releases, so name the beta exactly (or use `from: "0.9.0"` for the last
-stable release). Add `"FoxLogin"` to your target's dependencies. The package depends on
-[swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE on every platform).
+stable release). Add `"FoxLogin"` to your app target's dependencies; on a server, add
+`"FoxLoginServer"` for token verification (see below). The package depends on
+[swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE, Ed25519 for token
+verification).
 
 This SDK takes only the publishable key (`pk_live_…`), which is safe to ship in an app. Secret
 keys (`sk_live_…`) and organization API keys (`fk_live_…`) belong on your server, where a server
@@ -475,6 +477,48 @@ let fox = try FoxLoginClient(
     transport: MyMockTransport()
 )
 ```
+
+## Server-side token verification
+
+The separate `FoxLoginServer` product verifies Fox Login session tokens on a Swift server
+(Vapor, Hummingbird, ...). Apps that import only `FoxLogin` do not ship it.
+
+```swift
+import FoxLogin        // FoxLoginError, JSONValue
+import FoxLoginServer
+
+let verifier = FoxTokenVerifier() // one per process: it caches the key set
+
+func currentUser(_ authorization: String?) async throws -> FoxSessionClaims {
+    let token = authorization.map { String($0.dropFirst("Bearer ".count)) } ?? ""
+    let claims = try await verifier.verify(token, applicationId: "app_123")
+    // claims.sub is the user id; claims.rgn, claims.labels, claims.amr, claims.mfa, ...
+    return claims
+}
+
+// Before a sensitive action: a sign-in within 5 minutes, with a second factor.
+try FoxTokenVerifier.requireFreshAuth(claims, maxAge: 300, mfa: true) // throws step_up_required (403)
+```
+
+- Keys come from `https://api.foxlogin.app/.well-known/jwks.json` (parameter `jwksURLs`),
+  cached for an hour; a token naming an unknown `kid` fetches the set again, at most every 30
+  seconds. `keys: [kid: try .ed25519(raw)]` uses fixed keys instead.
+- Algorithms: **EdDSA** (Ed25519) and **ML-DSA-44** (FIPS 204, RFC 9964: JWK `kty: "AKP"`,
+  `alg: "ML-DSA-44"`, key in `pub`; pure ML-DSA with an empty context over
+  `base64url(header).base64url(payload)`). The key named by the token's `kid` decides the
+  algorithm: a token whose `alg` differs from its key's is refused, and so is every other `alg`
+  (`none`, `HS256`, `RS256`, ...). `algorithm: "ML-DSA-44"` also refuses tokens of the other
+  algorithm for an application that signs with ML-DSA-44 only.
+- Ed25519 is checked with CryptoKit / swift-crypto. CryptoKit and swift-crypto have ML-DSA-65
+  and ML-DSA-87 but not ML-DSA-44, so ML-DSA-44 is checked with a vendored copy of
+  [mldsa-native](https://github.com/pq-code-package/mldsa-native) v2.1.0 (portable C, Apache-2.0
+  OR ISC OR MIT; `Sources/CFoxMLDSA`, see `mldsa-native/VENDORED.md`), tested with the RFC 9964
+  example and a BouncyCastle-made signature. No signature check is ever skipped.
+- Then `iss` (`https://api.foxlogin.app`), `exp` and `nbf` (60 s leeway), `sub` and, when given,
+  `applicationId` (`wrong_application`). Failures throw `FoxLoginError` with status 401 and code
+  `invalid_token`; a key set that cannot be fetched gives `jwks_fetch_failed`.
+- Verification uses only public keys. Secret keys (`sk_live_…`) and organization API keys
+  (`fk_live_…`) are server-only: never put them in an iOS or macOS app.
 
 ## Platform notes
 
