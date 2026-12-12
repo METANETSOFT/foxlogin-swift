@@ -1,3 +1,27 @@
+## 0.11.0-beta.1 — 2026-12-11
+
+SDK contract 0.11: hosts and paths come from the discovery document. Pre-release.
+
+- On first use the client reads `GET /.well-known/foxlogin-configuration` (from the entry host,
+  or the new `discoveryURL` option) and sends every call where it says: region hosts, and the
+  method and path of every operation (`operationId`). A region or path added after this release
+  is used without an update. The account's region (calls after sign-in) is looked up in the
+  document's `regions`.
+- Cached in memory and in the session storage for its `max-age`; then served from the copy and
+  revalidated in the background with `If-None-Match` (`304` keeps it). A failed read never fails
+  a call: the last good copy is used, then the built-in defaults; a failure is retried after
+  30 seconds. `refreshDiscovery()` reads it now.
+- Host check: a document naming a host that is not `https` under `foxlogin.app` is ignored.
+  New option `allowedHosts`; the hosts of `baseURL`, `discoveryURL` and `regionHosts` are
+  trusted too. `http` only for `localhost` / `127.0.0.1`, and only when named.
+- New `request(_:params:query:body:)`: any operation by name, with the typed methods' headers,
+  access token, region rules and errors (`unknown_operation`, `operation_not_callable`,
+  `invalid_request` for a missing path parameter). New `operationURL(_:params:query:)` for pages
+  the browser opens.
+- A region the document lists with a status other than `active` gets no new sign-ups.
+- `oauthSignInURL`, `hostedSignInURL` and `hostedSignOutURL` take their paths from the document
+  copy in memory (the built-in paths before the first read).
+
 ## 0.10.0-beta.1 — 2026-12-10
 
 Client parts of SDK contract 0.10 (Fox Login JS SDK 0.10). Pre-release. Not compiled or tested

@@ -9,7 +9,7 @@ observable auth state, built on async/await.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", exact: "0.10.0-beta.1")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", exact: "0.11.0-beta.1")
 ```
 
 `from:` does not pick pre-releases, so name the beta exactly (or use `from: "0.9.0"` for the last
@@ -417,6 +417,51 @@ do {
     }
 }
 ```
+
+### Hosts and paths (discovery)
+
+The SDK does not hard-code where an operation lives. On first use it reads the deployment's
+discovery document, `GET /.well-known/foxlogin-configuration` (from the host of the publishable
+key's region, or `discoveryURL`), and sends every call where the document says: the host of each
+region and the method and path of each operation. An app that is never updated still reaches
+regions and paths Fox Login adds or moves later.
+
+- The document is kept in memory and in the session storage, used for its `max-age` (300 s),
+  then revalidated in the background with `If-None-Match` (a `304` keeps the copy).
+- When it cannot be read (network, `5xx`, an unknown format version, a host that fails the check
+  below), calls go on with the last good copy, and without one with the built-in defaults
+  (`https://<region>.auth.foxlogin.app` and the paths of this release). A failed read is retried
+  after 30 seconds, not on every call.
+- Every host of the document (Management API, region hosts, key sets) must be `https` on
+  `foxlogin.app` or a name under it; otherwise the whole document is ignored, so a tampered
+  document cannot send tokens elsewhere. Widen this only explicitly: `allowedHosts`
+  (`"auth.example.com"` admits it and the names under it over `https`; `"http://localhost"`),
+  or the hosts you pass as `baseURL`, `discoveryURL` and `regionHosts`. `http` is accepted only
+  for `localhost` and `127.0.0.1`.
+- A region the document lists with a status other than `active` gets no new sign-ups; existing
+  sessions there keep working.
+
+```swift
+let fox = try FoxLoginClient(
+    publishableKey: "pk_live_eu_x",
+    discoveryURL: URL(string: "https://eu.auth.example.com")!, // optional
+    allowedHosts: ["auth.example.com"]                         // self-hosting only
+)
+```
+
+Any operation of the document, also one newer than this package, is reachable by its
+`operationId` with the same headers, access token, region rules and errors as the typed methods:
+
+```swift
+let sessions = try await fox.request("client.sessions.list")
+try await fox.request("client.sessions.revoke", params: ["session_id": id])
+let page = try await fox.operationURL("hosted.sign_in", query: ["state": state]) // pages to open
+```
+
+`request` throws `unknown_operation` for a name it cannot find, `invalid_request` for a missing
+path parameter and `operation_not_callable` for an operation that is not an end-user API call
+(hosted pages: `operationURL`; Management API and provider callbacks). `refreshDiscovery()`
+reads the document now.
 
 ### Testing / self-hosting
 
