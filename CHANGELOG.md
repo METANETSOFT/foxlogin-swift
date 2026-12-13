@@ -1,5 +1,21 @@
 ## Unreleased
 
+Frontend and server entry points (SDK spec "Frontend and server split"):
+
+- New product `FoxLoginFrontend` with the core actor `FoxLoginFrontend` (configuration, sign-up
+  incl. steps, password and email-code sign-in, password reset, `verifyMfa`, tokens, profile,
+  own sessions, sign-out, `locate`, availability and IP checks, discovery). It does not depend
+  on swift-crypto.
+- One product per feature, extension methods on `FoxLoginFrontend` that are not linked when not
+  imported: `FoxLoginSocial`, `FoxLoginMagicLink`, `FoxLoginPasskeys`, `FoxLoginMfa`,
+  `FoxLoginSms`, `FoxLoginHosted`, `FoxLoginInvitations`.
+- `handleSocialRedirect(_:expectedState:)` (social returns only) and
+  `handleMagicLinkRedirect(_:)` (sign-in links only); `handleRedirect` of `FoxLogin` reads both.
+- `FoxLogin` stays the all-in-one import: it re-exports the core and every feature, and
+  `FoxLoginClient` is now a type alias of `FoxLoginFrontend` with the same methods.
+- `FoxLoginServer` (token verification) now depends on `FoxLoginFrontend` only, not on the
+  feature products.
+
 - `FOXLOGIN_BASE_URL` environment variable: the deployment root (e.g.
   `https://api-staging.foxlogin.app`) where the discovery document is read, for `FoxLoginClient`
   (region hosts then come from the document) and `FoxTokenVerifier` (issuer and key sets).

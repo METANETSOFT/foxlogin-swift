@@ -215,7 +215,7 @@ final class LockedBox<Value>: @unchecked Sendable {
 /// Fetches, checks, caches and revalidates the discovery document of one
 /// client. Never throws: a failure only decides which copy is used (the last
 /// good one, then the built-in defaults).
-actor Discovery {
+package actor Discovery {
     static let path = "/.well-known/foxlogin-configuration"
     static let builtInIssuer = "https://api.foxlogin.app"
     static let builtInManagementAPI = "https://api.foxlogin.app"
@@ -455,12 +455,12 @@ actor Discovery {
     }
 
     /// The operation by name: the document's, else the built-in one.
-    nonisolated func operation(_ name: String) -> DiscoveryOperation? {
+    package nonisolated func operation(_ name: String) -> DiscoveryOperation? {
         snapshot.value?.operations[name] ?? Self.builtInOperations[name]
     }
 
     /// `path` with each `{name}` replaced by the percent-encoded value.
-    static func fill(_ path: String, params: [String: String]) throws -> String {
+    package static func fill(_ path: String, params: [String: String]) throws -> String {
         var result = ""
         var rest = Substring(path)
         while let open = rest.firstIndex(of: "{") {

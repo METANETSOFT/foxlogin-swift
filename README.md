@@ -22,6 +22,56 @@ This SDK takes only the publishable key (`pk_live_…`), which is safe to ship i
 keys (`sk_live_…`) and organization API keys (`fk_live_…`) belong on your server, where a server
 SDK calls the Management API with them. Never put them in an app.
 
+## Two entry points: frontend and server
+
+The package has a frontend side and a server side, and the import says which one code is for:
+
+| Import | For | What |
+| --- | --- | --- |
+| `import FoxLoginFrontend` | the app (publishable key) | `FoxLoginFrontend`: configuration, sign-up (one call and in steps), password and email-code sign-in, password reset, `verifyMfa` with a code, tokens and refresh, profile, own sessions (`request`), sign-out, `locate`, availability and IP checks, discovery |
+| `import FoxLoginServer` | your server (Vapor, Hummingbird, ...) | `FoxTokenVerifier`: session-token verification (this SDK has no Management API client; use a server SDK for that) |
+| `import FoxLogin` | the app | everything of the frontend in one import, as in earlier versions (`FoxLoginClient`, `handleRedirect`) |
+
+Each frontend feature is its own SwiftPM product with extension methods on `FoxLoginFrontend`.
+Add only the products you use to the app target: a feature you do not import is not compiled
+into the app (nor is swift-crypto, which only `FoxLoginHosted` needs on the frontend).
+
+| Product / import | Methods |
+| --- | --- |
+| `FoxLoginSocial` | `googleSignInURL`, `oauthSignInURL` (Google, Microsoft, GitHub, Apple), `exchangeGoogleCode`, `completeGoogleSignUp`, `handleSocialRedirect`, `parseGoogleRedirect` |
+| `FoxLoginMagicLink` | `sendMagicLink`, `signInWithMagicLink`, `handleMagicLinkRedirect` |
+| `FoxLoginPasskeys` | `startPasskeyRegistration`, `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa` |
+| `FoxLoginMfa` | `setupTotp`, `enableTotp`, `disableTotp`, `sendMfaSmsCode`, `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`, `stepUp` |
+| `FoxLoginSms` | `sendSmsCode`, `signInWithSms` |
+| `FoxLoginHosted` | `createPkce`, `hostedSignInURL`, `exchangeHostedCode`, `handleHostedRedirect`, `hostedSignOutURL` |
+| `FoxLoginInvitations` | `lookupInvitation`, `acceptInvitation` |
+
+`handleSocialRedirect` reads social returns only and `handleMagicLinkRedirect` sign-in links
+only; `handleRedirect` of `FoxLogin` reads both.
+
+```swift
+// App target dependencies: "FoxLoginFrontend", "FoxLoginSocial"
+import FoxLoginFrontend
+import FoxLoginSocial
+
+let fox = try FoxLoginFrontend(publishableKey: "pk_live_eu_...")
+_ = try await fox.signIn(email: "a@b.com", password: "secret12")
+let url = try fox.oauthSignInURL(provider: "github", redirectURI: "myapp://auth", state: state)
+// ... in the ASWebAuthenticationSession callback:
+let result = try await fox.handleSocialRedirect(callbackURL, expectedState: state)
+```
+
+```swift
+// Server target dependency: "FoxLoginServer"
+import FoxLoginServer
+
+let verifier = FoxTokenVerifier()
+let claims = try await verifier.verify(token)   // FoxSessionClaims: sub, rgn, sid, amr, ...
+```
+
+`import FoxLogin` and `FoxLoginClient` keep working unchanged: `FoxLoginClient` is the same actor
+as `FoxLoginFrontend`, with every feature's methods. The rest of this README uses it.
+
 ## Quick start
 
 ```swift

@@ -137,31 +137,6 @@ public enum SignInResult: Sendable, Equatable {
     case mfaSetupRequired(mfaToken: String, factors: [String] = [])
 }
 
-/// The answer of `setupTotp(mfaToken:)`: the secret and an `otpauth://` URL
-/// to show as a QR code.
-public struct TotpSetup: Sendable, Equatable {
-    public let secret: String
-    public let otpauthURL: String
-
-    public init(secret: String, otpauthURL: String) {
-        self.secret = secret
-        self.otpauthURL = otpauthURL
-    }
-}
-
-/// The answer of `enableTotp(code:mfaToken:)`: the one-time recovery codes
-/// (empty when the application turned them off) and, when a waiting
-/// sign-in finished (`mfaToken`), the signed-in user.
-public struct TotpEnabled: Sendable, Equatable {
-    public let recoveryCodes: [String]
-    public let user: FoxUser?
-
-    public init(recoveryCodes: [String], user: FoxUser?) {
-        self.recoveryCodes = recoveryCodes
-        self.user = user
-    }
-}
-
 /// The answer of `checkIp()`: the visitor's IP country (`nil` when unknown)
 /// and whether the application lets them sign up / sign in from there.
 public struct IpCheck: Codable, Sendable, Equatable {
@@ -336,66 +311,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
     }
 }
 
-/// The query of the page Google sign-in returned to, read by
-/// `parseGoogleRedirect(_:expectedState:)`.
-public enum GoogleRedirect: Sendable, Equatable {
-    /// `fox_code`, and `fox_region` (the region that issued the code): pass
-    /// both to `exchangeGoogleCode(_:region:)`.
-    case code(String, state: String?, region: String?)
-    /// `fox_status=country_required` with `fox_ticket`: ask the user's
-    /// country, then call `completeGoogleSignUp(ticket:country:)`.
-    case countryRequired(ticket: String, state: String?)
-    /// `fox_status=profile_required`: the application requires fields Google
-    /// does not give (`fields`, from `fox_fields`, e.g. `["username"]`).
-    /// Ask for them, and for the country when `country` (`fox_country`) is
-    /// `nil`, then call `completeGoogleSignUp(ticket:country:profile:)`.
-    case profileRequired(ticket: String, fields: [String], country: String?, state: String?)
-    /// `fox_error`, e.g. `access_denied`: the sign-in did not finish.
-    case error(String, state: String?)
-    /// `fox_magic`: the token of an emailed sign-in link, and `fox_region`.
-    /// Pass both to `signInWithMagicLink(token:region:)`.
-    case magicLink(token: String, region: String?)
-}
-
-/// Reads the URL a social sign-in (or an emailed sign-in link) returned to,
-/// for example the callback URL of `ASWebAuthenticationSession`. Returns
-/// `nil` when `url` is not a Fox Login return (no `fox_code`, `fox_status`,
-/// `fox_error` or `fox_magic`).
-///
-/// When you passed a `state` to `oauthSignInURL`, pass the same value as
-/// `expectedState`: a different `state` throws `FoxLoginError` with code
-/// `invalid_state`. Sign-in links carry no state, so it is not checked for
-/// them.
-public func parseGoogleRedirect(_ url: URL, expectedState: String? = nil) throws -> GoogleRedirect? {
-    var query: [String: String] = [:]
-    for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] where query[item.name] == nil {
-        query[item.name] = item.value ?? ""
-    }
-    guard query["fox_code"] != nil || query["fox_status"] != nil || query["fox_error"] != nil || query["fox_magic"] != nil else {
-        return nil
-    }
-    if let magic = query["fox_magic"], !magic.isEmpty {
-        return .magicLink(token: magic, region: query["fox_region"].flatMap { $0.isEmpty ? nil : $0 })
-    }
-    let state = query["state"]
-    if let expectedState, state != expectedState {
-        throw FoxLoginError(status: 400, code: "invalid_state", message: "The sign-in did not start in this app. Start again.")
-    }
-    if let error = query["fox_error"] { return .error(error, state: state) }
-    if query["fox_status"] == "country_required" { return .countryRequired(ticket: query["fox_ticket"] ?? "", state: state) }
-    if query["fox_status"] == "profile_required" {
-        let fields = (query["fox_fields"] ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
-        let country = query["fox_country"].flatMap { $0.isEmpty ? nil : $0 }
-        return .profileRequired(ticket: query["fox_ticket"] ?? "", fields: fields, country: country, state: state)
-    }
-    let region = query["fox_region"].flatMap { $0.isEmpty ? nil : $0 }
-    return .code(query["fox_code"] ?? "", state: state, region: region)
-}
-
 /// A `TokenPair` plus the signed-in user, decoded straight from `sign_up/verify`,
 /// `sign_in` and `token` responses.
-struct SessionPayload: Decodable {
-    let user: FoxUser
+package struct SessionPayload: Decodable {
+    package let user: FoxUser
     let sessionId: String
     let accessToken: String
     let refreshToken: String
@@ -411,7 +330,7 @@ struct SessionPayload: Decodable {
         case expiresIn = "expires_in"
     }
 
-    var tokenPair: TokenPair {
+    package var tokenPair: TokenPair {
         TokenPair(sessionId: sessionId, accessToken: accessToken, refreshToken: refreshToken, tokenType: tokenType, expiresIn: expiresIn)
     }
 }
@@ -532,65 +451,6 @@ struct UpdateProfileRequest: Encodable {
     let profile: [String: JSONValue]?
 }
 
-struct GoogleCodeRequest: Encodable {
-    let code: String
-}
-
-struct GoogleCompleteRequest: Encodable {
-    let ticket: String
-    let country: String?
-    let profile: [String: JSONValue]?
-}
-
-struct PhoneRequest: Encodable {
-    let phone: String
-}
-
-struct SmsVerifyRequest: Encodable {
-    let phone: String
-    let code: String
-}
-
-struct TotpSetupResponse: Decodable {
-    let secret: String
-    let otpauthURL: String
-    enum CodingKeys: String, CodingKey {
-        case secret
-        case otpauthURL = "otpauth_url"
-    }
-}
-
-/// `totp/enable`: recovery codes, plus a session when an `mfa_token` finished a sign-in.
-struct TotpEnableResponse: Decodable {
-    let recoveryCodes: [String]?
-    let user: FoxUser?
-    let sessionId: String?
-    let accessToken: String?
-    let refreshToken: String?
-    let tokenType: String?
-    let expiresIn: Int?
-
-    enum CodingKeys: String, CodingKey {
-        case recoveryCodes = "recovery_codes"
-        case user
-        case sessionId = "session_id"
-        case accessToken = "access_token"
-        case refreshToken = "refresh_token"
-        case tokenType = "token_type"
-        case expiresIn = "expires_in"
-    }
-}
-
-/// A 2FA call body: `code` (when any) and, during a sign-in, `mfa_token`.
-struct MfaCallRequest: Encodable {
-    let code: String?
-    let mfaToken: String?
-    enum CodingKeys: String, CodingKey {
-        case code
-        case mfaToken = "mfa_token"
-    }
-}
-
 struct VerifySignUpRequest: Encodable {
     let email: String
     let code: String
@@ -670,240 +530,9 @@ struct ErrorEnvelope: Decodable {
 
 // MARK: - Contract 0.10
 
-/// The social sign-in providers `oauthSignInURL(provider:…)` accepts.
-public let socialProviders = ["google", "microsoft", "github", "apple"]
-
-/// The hosted pages `hostedSignInURL(…)` can open.
-public let hostedPages = ["sign-in", "sign-up", "reset-password"]
-
-/// What `handleRedirect(_:expectedState:)` found in a return URL.
-public enum RedirectResult: Sendable, Equatable {
-    /// A code or sign-in link was exchanged.
-    case completed(SignInResult)
-    /// A new social user whose country is needed: ask for it, then
-    /// `completeGoogleSignUp(ticket:country:)`.
-    case countryRequired(ticket: String)
-    /// A new social user who must fill in `fields` (and the country when
-    /// `country` is `nil`), then `completeGoogleSignUp(ticket:country:profile:)`.
-    case profileRequired(ticket: String, fields: [String], country: String?)
-}
-
-/// The answer of `stepUp(password:code:)`: when the user last proved who
-/// they are and how. The stored access token now carries these claims.
-public struct StepUpResult: Sendable, Equatable {
-    /// Seconds since the epoch.
-    public let authTime: Int64
-    /// How the user signed in, e.g. `["pwd"]` or `["pwd", "otp"]`.
-    public let amr: [String]
-    /// Whether a second factor was used.
-    public let mfa: Bool
-
-    public init(authTime: Int64, amr: [String], mfa: Bool) {
-        self.authTime = authTime
-        self.amr = amr
-        self.mfa = mfa
-    }
-}
-
-/// The answer of `enableSmsMfa(code:mfaToken:)`: the number codes go to
-/// and, when a waiting sign-in finished (`mfaToken`), the signed-in user.
-public struct SmsMfaEnabled: Sendable, Equatable {
-    public let phone: String
-    public let user: FoxUser?
-
-    public init(phone: String, user: FoxUser?) {
-        self.phone = phone
-        self.user = user
-    }
-}
-
-/// A passkey of the signed-in user.
-public struct Passkey: Codable, Sendable, Equatable {
-    public let id: String
-    public let name: String
-    /// The passkey's provider syncs it to the user's other devices.
-    public let backedUp: Bool
-    public let createdAt: String?
-    public let lastUsedAt: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case name
-        case backedUp = "backed_up"
-        case createdAt = "created_at"
-        case lastUsedAt = "last_used_at"
-    }
-
-    public init(id: String, name: String, backedUp: Bool, createdAt: String?, lastUsedAt: String?) {
-        self.id = id
-        self.name = name
-        self.backedUp = backedUp
-        self.createdAt = createdAt
-        self.lastUsedAt = lastUsedAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        backedUp = try c.decodeIfPresent(Bool.self, forKey: .backedUp) ?? false
-        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
-        lastUsedAt = try c.decodeIfPresent(String.self, forKey: .lastUsedAt)
-    }
-}
-
-/// The start of a passkey ceremony. Hand `options` (`{"publicKey": {...}}`,
-/// WebAuthn's JSON form) to `ASAuthorizationPlatformPublicKeyCredentialProvider`
-/// (or another passkey API), then send its answer back with `passkeyToken`.
-public struct PasskeyChallenge: Decodable, Sendable, Equatable {
-    /// Send it back with the authenticator's answer. Works once, for 5 minutes.
-    public let passkeyToken: String
-    public let options: [String: JSONValue]
-    public let expiresIn: Int
-
-    enum CodingKeys: String, CodingKey {
-        case passkeyToken = "passkey_token"
-        case options
-        case expiresIn = "expires_in"
-    }
-
-    public init(passkeyToken: String, options: [String: JSONValue], expiresIn: Int) {
-        self.passkeyToken = passkeyToken
-        self.options = options
-        self.expiresIn = expiresIn
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        passkeyToken = try c.decode(String.self, forKey: .passkeyToken)
-        options = try c.decodeIfPresent([String: JSONValue].self, forKey: .options) ?? [:]
-        expiresIn = try c.decodeIfPresent(Int.self, forKey: .expiresIn) ?? 0
-    }
-}
-
-/// A PKCE pair for the hosted pages: put `challenge` in the URL, keep
-/// `verifier` secret until `exchangeHostedCode`.
-public struct Pkce: Sendable, Equatable, CustomStringConvertible {
-    public let verifier: String
-    public let challenge: String
-
-    public init(verifier: String, challenge: String) {
-        self.verifier = verifier
-        self.challenge = challenge
-    }
-
-    public var description: String { "Pkce(challenge: \(challenge))" }
-}
-
-/// What an invitation token (`fox_invitation` in the emailed link) stands
-/// for, from `lookupInvitation(token:)`.
-public struct InvitationInfo: Decodable, Sendable, Equatable {
-    public struct Application: Decodable, Sendable, Equatable {
-        public let id: String
-        public let name: String
-    }
-
-    /// `allowed`: password sign-in is on. `required`: the account needs a password.
-    public struct PasswordRule: Decodable, Sendable, Equatable {
-        public let allowed: Bool
-        public let required: Bool
-    }
-
-    /// `pending`.
-    public let status: String
-    public let application: Application
-    public let email: String
-    public let country: String?
-    public let name: String?
-    /// Profile values the invitation already sets.
-    public let profile: [String: JSONValue]
-    public let inviterName: String?
-    /// Labels the user will get; a value is a string or a list of strings.
-    public let labels: [String: JSONValue]
-    public let redirectURL: String?
-    public let expiresAt: String?
-    public let password: PasswordRule
-    /// The application's user fields.
-    public let userFields: AppConfig.UserFields?
-
-    enum CodingKeys: String, CodingKey {
-        case status
-        case application
-        case email
-        case country
-        case name
-        case profile
-        case inviterName = "inviter_name"
-        case labels
-        case redirectURL = "redirect_url"
-        case expiresAt = "expires_at"
-        case password
-        case userFields = "user_fields"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
-        application = try c.decode(Application.self, forKey: .application)
-        email = try c.decode(String.self, forKey: .email)
-        country = try c.decodeIfPresent(String.self, forKey: .country)
-        name = try c.decodeIfPresent(String.self, forKey: .name)
-        profile = try c.decodeIfPresent([String: JSONValue].self, forKey: .profile) ?? [:]
-        inviterName = try c.decodeIfPresent(String.self, forKey: .inviterName)
-        labels = try c.decodeIfPresent([String: JSONValue].self, forKey: .labels) ?? [:]
-        redirectURL = try c.decodeIfPresent(String.self, forKey: .redirectURL)
-        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
-        password = try c.decodeIfPresent(PasswordRule.self, forKey: .password) ?? PasswordRule(allowed: false, required: false)
-        userFields = try c.decodeIfPresent(AppConfig.UserFields.self, forKey: .userFields)
-    }
-}
-
 /// `{"status": ...}`, the answer of the calls that send something.
 struct StatusResponse: Decodable {
     let status: String?
-}
-
-struct StepUpResponse: Decodable {
-    let sessionId: String?
-    let accessToken: String?
-    let expiresIn: Int?
-    let authTime: Int64?
-    let amr: [String]?
-    let mfa: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case sessionId = "session_id"
-        case accessToken = "access_token"
-        case expiresIn = "expires_in"
-        case authTime = "auth_time"
-        case amr
-        case mfa
-    }
-}
-
-/// `mfa/sms/enable`: the number, plus a session when an `mfa_token` finished a sign-in.
-struct SmsEnableResponse: Decodable {
-    let phone: String?
-    let user: FoxUser?
-    let sessionId: String?
-    let accessToken: String?
-    let refreshToken: String?
-    let tokenType: String?
-    let expiresIn: Int?
-
-    enum CodingKeys: String, CodingKey {
-        case phone
-        case user
-        case sessionId = "session_id"
-        case accessToken = "access_token"
-        case refreshToken = "refresh_token"
-        case tokenType = "token_type"
-        case expiresIn = "expires_in"
-    }
-}
-
-struct PasskeyList: Decodable {
-    let data: [Passkey]
 }
 
 struct StartSignUpRequest: Encodable {
@@ -919,8 +548,14 @@ struct CompleteSignUpRequest: Encodable {
     let profile: [String: JSONValue]?
 }
 
-struct TokenRequest: Encodable {
-    let token: String
+package struct PhoneRequest: Encodable {
+    package let phone: String
+    package init(phone: String) { self.phone = phone }
+}
+
+package struct TokenRequest: Encodable {
+    package let token: String
+    package init(token: String) { self.token = token }
 }
 
 struct TokenPasswordRequest: Encodable {
@@ -928,77 +563,10 @@ struct TokenPasswordRequest: Encodable {
     let password: String
 }
 
-struct StepUpRequest: Encodable {
-    let password: String?
-    let code: String?
-}
-
-struct AcceptInvitationRequest: Encodable {
-    let token: String
-    let password: String?
-    let name: String?
-    let profile: [String: JSONValue]?
-}
-
-struct MagicLinkRequest: Encodable {
-    let email: String
-    let redirectURI: String
-    enum CodingKeys: String, CodingKey {
-        case email
-        case redirectURI = "redirect_uri"
-    }
-}
-
-struct MfaTokenRequest: Encodable {
-    let mfaToken: String
+package struct MfaTokenRequest: Encodable {
+    package let mfaToken: String
+    package init(mfaToken: String) { self.mfaToken = mfaToken }
     enum CodingKeys: String, CodingKey { case mfaToken = "mfa_token" }
 }
 
-/// A 2FA call body with a `phone` (SMS setup) and, during a sign-in, `mfa_token`.
-struct SmsSetupRequest: Encodable {
-    let phone: String
-    let mfaToken: String?
-    enum CodingKeys: String, CodingKey {
-        case phone
-        case mfaToken = "mfa_token"
-    }
-}
-
 struct EmptyRequest: Encodable {}
-
-struct RenamePasskeyRequest: Encodable {
-    let name: String
-}
-
-struct FinishPasskeyRegistrationRequest: Encodable {
-    let passkeyToken: String
-    let credential: [String: JSONValue]
-    let name: String?
-    enum CodingKeys: String, CodingKey {
-        case passkeyToken = "passkey_token"
-        case credential
-        case name
-    }
-}
-
-struct FinishPasskeyRequest: Encodable {
-    let mfaToken: String?
-    let passkeyToken: String
-    let credential: [String: JSONValue]
-    enum CodingKeys: String, CodingKey {
-        case mfaToken = "mfa_token"
-        case passkeyToken = "passkey_token"
-        case credential
-    }
-}
-
-struct HostedTokenRequest: Encodable {
-    let code: String
-    let codeVerifier: String
-    let redirectURI: String
-    enum CodingKeys: String, CodingKey {
-        case code
-        case codeVerifier = "code_verifier"
-        case redirectURI = "redirect_uri"
-    }
-}

@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import FoxLogin
+@testable import FoxLoginFrontend
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif

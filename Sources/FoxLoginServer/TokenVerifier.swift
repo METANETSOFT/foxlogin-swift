@@ -1,7 +1,7 @@
 import CFoxMLDSA
 import Crypto
 import Foundation
-import FoxLogin
+import FoxLoginFrontend
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
