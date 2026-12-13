@@ -132,7 +132,7 @@ final class BaseUrlEnvTests: XCTestCase {
         let net = EnvNet(root: "https://api-env2.foxlogin.app", jwks: jwks)
         let token = try Self.token(privateKey, kid: "env-1", issuer: "https://api-env2.foxlogin.app")
 
-        let claims = try await FoxTokenVerifier(transport: net).verify(token)
+        let claims = try await FoxTokenVerifier(transport: net).verify(token, applicationId: "app_1")
         XCTAssertEqual(claims.sub, "usr_eu_1")
         XCTAssertEqual(net.calls, [
             "https://api-env2.foxlogin.app/.well-known/foxlogin-configuration",
@@ -141,7 +141,7 @@ final class BaseUrlEnvTests: XCTestCase {
 
         // An explicit discoveryURL wins over the variable.
         let other = EnvNet(root: "https://api-env2.foxlogin.app", jwks: jwks)
-        _ = try await FoxTokenVerifier(transport: other, discoveryURL: URL(string: "https://api-other.foxlogin.app")!).verify(token)
+        _ = try await FoxTokenVerifier(transport: other, discoveryURL: URL(string: "https://api-other.foxlogin.app")!).verify(token, applicationId: "app_1")
         XCTAssertEqual(other.calls.first, "https://api-other.foxlogin.app/.well-known/foxlogin-configuration")
     }
 
@@ -150,7 +150,7 @@ final class BaseUrlEnvTests: XCTestCase {
         let net = EnvNet(root: "https://api.foxlogin.app")
         let privateKey = Curve25519.Signing.PrivateKey()
         let token = try Self.token(privateKey, kid: "k", issuer: "https://api.foxlogin.app")
-        _ = try? await FoxTokenVerifier(transport: net).verify(token)
+        _ = try? await FoxTokenVerifier(transport: net).verify(token, applicationId: "app_1")
         XCTAssertEqual(net.calls, [foxLoginJWKSURL])
     }
 

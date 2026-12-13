@@ -50,6 +50,9 @@ public struct FoxSessionClaims: Sendable, Equatable {
     public let rgn: String?
     /// The application id.
     public let app: String?
+    /// The intended audience (the application id), present on tokens issued after
+    /// fox-operations#3960. Falls back to `app` for tokens issued before `aud` existed.
+    public let aud: String?
     /// The session id.
     public let sid: String?
     /// Each value is `.string` or an `.array` of `.string`.
@@ -145,7 +148,16 @@ public actor FoxTokenVerifier {
     /// Verifies `token` and returns its claims, or throws ``FoxLoginError``.
     ///
     /// - Parameters:
-    ///   - applicationId: the `app` claim must equal it (`wrong_application`).
+    ///   - applicationId: the token's audience (`aud`, or `app` on a token issued before `aud`
+    ///     existed) must equal it; otherwise refused with `wrong_application` (401). Every
+    ///     application in a region signs with the same region key, so without this check a
+    ///     valid signature alone never says which application issued the token
+    ///     (fox-operations#3960): a free account in a different application could otherwise
+    ///     produce a token your backend would accept as one of your own users.
+    ///   - multiApp: set `true` instead of `applicationId` only when this backend deliberately
+    ///     serves more than one Fox Login application and checks `claims.aud` itself afterward.
+    ///     Neither `applicationId` nor `multiApp` throws `missingApplicationId` (401): a backend
+    ///     must say explicitly which application(s) it trusts.
     ///   - jwksURLs: the key sets to read keys from. Default: the discovery document's
     ///     (see `discoveryURL` / `FOXLOGIN_BASE_URL`), else ``foxLoginJWKSURL``.
     ///   - keys: keys by `kid` instead of fetching a key set (tests, pinned keys).
@@ -154,6 +166,7 @@ public actor FoxTokenVerifier {
     public func verify(
         _ token: String,
         applicationId: String? = nil,
+        multiApp: Bool = false,
         jwksURLs: [String]? = nil,
         keys: [String: FoxVerificationKey]? = nil,
         issuer: String? = nil,
@@ -202,8 +215,18 @@ public actor FoxTokenVerifier {
         guard ok else { throw Self.invalid("Signature verification failed.") }
 
         let claims = try checkClaims(try Self.parseObject(parts[1], "payload"), issuer: resolvedIssuer)
-        if let applicationId, applicationId != claims.app {
-            throw FoxLoginError(status: 401, code: "wrong_application", message: "The token belongs to another application.")
+        if let applicationId {
+            if applicationId != (claims.aud ?? claims.app) {
+                throw FoxLoginError(status: 401, code: "wrong_application", message: "The token belongs to another application.")
+            }
+        } else if !multiApp {
+            // Every application in a region signs with the same region key: without an
+            // applicationId (or an explicit multiApp opt-in) a valid signature alone never
+            // says which application issued the token (fox-operations#3960).
+            throw FoxLoginError(
+                status: 401, code: FoxLoginErrorCode.missingApplicationId,
+                message: "verify() needs applicationId (or multiApp: true) to know which application's tokens to accept."
+            )
         }
         if !claims.requirements.isEmpty {
             // A restricted token of a sign-in that still owes something is never a signed-in user.
@@ -443,7 +466,7 @@ public actor FoxTokenVerifier {
             break
         }
         return FoxSessionClaims(
-            iss: iss, sub: sub, rgn: str("rgn"), app: str("app"), sid: str("sid"), labels: labels,
+            iss: iss, sub: sub, rgn: str("rgn"), app: str("app"), aud: str("aud"), sid: str("sid"), labels: labels,
             iat: Self.integer(p["iat"]), exp: exp, amr: amr, authTime: Self.integer(p["auth_time"]),
             mfa: bool("mfa") ?? false, mfaTime: Self.integer(p["mfa_time"]), email: str("email"),
             emailVerified: bool("email_verified"), phoneNumber: str("phone_number"),
