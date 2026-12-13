@@ -90,6 +90,10 @@ public enum FoxLoginErrorCode {
     public static let invalidPhone = "invalid_phone"
     /// 400: not a valid username.
     public static let invalidUsername = "invalid_username"
+    /// 401: `applicationId` (or `multiApp`) was not given to `FoxTokenVerifier.verify`. Every
+    /// application in a region signs with the same region key, so a valid signature alone
+    /// never says which application issued a token (fox-operations#3960).
+    public static let missingApplicationId = "missing_application_id"
 }
 
 extension FoxLoginError {
