@@ -458,6 +458,15 @@ regions and paths Fox Login adds or moves later.
   for `localhost` and `127.0.0.1`.
 - A region the document lists with a status other than `active` gets no new sign-ups; existing
   sessions there keep working.
+- **`FOXLOGIN_BASE_URL` (staging, self-hosting).** Set this environment variable to the
+  deployment root, e.g. `FOXLOGIN_BASE_URL=https://api-staging.foxlogin.app`, and
+  `FoxLoginClient` (without `baseURL` / `discoveryURL`) reads the discovery document there, trusts
+  that host and takes the region hosts from the document; `FoxTokenVerifier` (without
+  `discoveryURL`, and when `verify` gets no `issuer` / `jwksURLs`) reads the issuer and key sets
+  from it. It is read through `ProcessInfo.processInfo.environment` (macOS, Linux servers, or an
+  Xcode scheme's environment); an installed iOS app normally has no such variable, so pass
+  `discoveryURL` there. Explicit options win over the variable; this package has no management
+  client.
 
 ```swift
 let fox = try FoxLoginClient(

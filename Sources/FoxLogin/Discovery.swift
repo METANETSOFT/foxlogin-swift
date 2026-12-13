@@ -9,6 +9,25 @@ import FoundationNetworking
 // of server of every operation. A client that is never updated still reaches
 // regions and paths added after it was released.
 
+/// The environment variable naming the deployment root (e.g. staging), where the discovery
+/// document is served: `FOXLOGIN_BASE_URL=https://api-staging.foxlogin.app`.
+public let foxLoginBaseURLEnvironmentVariable = "FOXLOGIN_BASE_URL"
+
+/// `FOXLOGIN_BASE_URL` from `environment` (default: the process environment, read through
+/// `ProcessInfo` on every platform that has one), trimmed and without trailing slashes; `nil`
+/// when unset, empty or not a URL. It names the deployment's root, where
+/// `/.well-known/foxlogin-configuration` is served. Explicit `baseURL` / `discoveryURL` options
+/// win over it.
+public func foxLoginBaseURLFromEnvironment(
+    _ environment: [String: String] = ProcessInfo.processInfo.environment
+) -> URL? {
+    guard var value = environment[foxLoginBaseURLEnvironmentVariable]?
+        .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+    while value.hasSuffix("/") { value.removeLast() }
+    guard !value.isEmpty, let url = URL(string: value), url.scheme != nil, url.host != nil else { return nil }
+    return url
+}
+
 /// One operation of the discovery document: what is needed to send it.
 public struct DiscoveryOperation: Sendable, Equatable {
     /// `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.
@@ -54,7 +73,7 @@ public struct DiscoveryDocument: Sendable, Equatable {
 
     /// Parses and validates a document; `nil` when it is not a document of a
     /// version this SDK knows. Unknown fields are ignored.
-    static func parse(_ data: Data) -> DiscoveryDocument? {
+    public static func parse(_ data: Data) -> DiscoveryDocument? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return parse(object)
     }
@@ -101,6 +120,13 @@ public struct DiscoveryDocument: Sendable, Equatable {
             jwksURIs: jwksURIs,
             operations: operations
         )
+    }
+
+    /// Whether every host the document names passes the host check: `https` on `foxlogin.app`
+    /// or a name under it, an entry of `allowedHosts`, or the host of a URL in `trusting`
+    /// (the URLs the developer or `FOXLOGIN_BASE_URL` gave).
+    public func namesOnlyTrustedHosts(trusting: [String], allowedHosts: [String] = []) -> Bool {
+        HostPolicy(allowed: allowedHosts, explicit: trusting).allows(self)
     }
 
     /// Every host the SDK may send something to: the Management API, the

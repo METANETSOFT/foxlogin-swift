@@ -91,6 +91,13 @@ public actor FoxTokenVerifier {
         let fetchedAt: Date
     }
 
+    /// The issuer and key sets read from a discovery document.
+    private struct Discovered {
+        let issuer: String
+        let jwksURLs: [String]
+        let fetchedAt: Date
+    }
+
     private static let cacheTTL: TimeInterval = 3600
     private static let unknownKidCooldown: TimeInterval = 30
     private static let leeway = 60
@@ -99,29 +106,45 @@ public actor FoxTokenVerifier {
     private let transport: FoxLoginTransport
     private let clock: @Sendable () -> Date
     private var cache: [String: Cached] = [:]
+    /// Where the discovery document is read for the default issuer and key sets: the
+    /// `discoveryURL` option, else `FOXLOGIN_BASE_URL`; `nil` means the built-in values.
+    private let discoveryURL: URL?
+    private var discovered: Discovered?
+    private var discoveryFailedAt: Date?
 
     /// - Parameters:
     ///   - transport: fetches the key sets.
     ///   - clock: the current time (tests).
-    public init(transport: FoxLoginTransport = URLSessionTransport(), clock: @escaping @Sendable () -> Date = { Date() }) {
+    ///   - discoveryURL: where to read the discovery document (a deployment root or the document's
+    ///     URL) for the issuer and key sets when `verify` is not given them. Default: the
+    ///     `FOXLOGIN_BASE_URL` environment variable (e.g. `https://api-staging.foxlogin.app`),
+    ///     else the built-in ``foxLoginIssuer`` and ``foxLoginJWKSURL`` without reading a document.
+    ///     The document's hosts must be `https` under `foxlogin.app` or this URL's host.
+    public init(
+        transport: FoxLoginTransport = URLSessionTransport(),
+        clock: @escaping @Sendable () -> Date = { Date() },
+        discoveryURL: URL? = nil
+    ) {
         self.transport = transport
         self.clock = clock
+        self.discoveryURL = discoveryURL ?? foxLoginBaseURLFromEnvironment()
     }
 
     /// Verifies `token` and returns its claims, or throws ``FoxLoginError``.
     ///
     /// - Parameters:
     ///   - applicationId: the `app` claim must equal it (`wrong_application`).
-    ///   - jwksURLs: the key sets to read keys from.
+    ///   - jwksURLs: the key sets to read keys from. Default: the discovery document's
+    ///     (see `discoveryURL` / `FOXLOGIN_BASE_URL`), else ``foxLoginJWKSURL``.
     ///   - keys: keys by `kid` instead of fetching a key set (tests, pinned keys).
-    ///   - issuer: the expected `iss`.
+    ///   - issuer: the expected `iss`. Default: the discovery document's, else ``foxLoginIssuer``.
     ///   - algorithm: `EdDSA` or `ML-DSA-44`; tokens of the other one are refused.
     public func verify(
         _ token: String,
         applicationId: String? = nil,
-        jwksURLs: [String] = [foxLoginJWKSURL],
+        jwksURLs: [String]? = nil,
         keys: [String: FoxVerificationKey]? = nil,
-        issuer: String = foxLoginIssuer,
+        issuer: String? = nil,
         algorithm: String? = nil
     ) async throws -> FoxSessionClaims {
         if let algorithm, algorithm != FoxVerificationKey.eddsa, algorithm != FoxVerificationKey.mlDsa44 {
@@ -147,7 +170,16 @@ public actor FoxTokenVerifier {
             throw Self.invalid("The application's tokens are signed with \(algorithm); this token uses \(alg).")
         }
 
-        let key = try await findKey(kid, keys: keys, urls: jwksURLs)
+        // Explicit values win; then the discovery document (discoveryURL / FOXLOGIN_BASE_URL);
+        // then the built-in issuer and key set. Pinned `keys` read no document.
+        var resolvedIssuer = issuer ?? foxLoginIssuer
+        var resolvedJWKS = jwksURLs ?? [foxLoginJWKSURL]
+        if keys == nil, issuer == nil || jwksURLs == nil, let found = await discoveredDefaults() {
+            if issuer == nil { resolvedIssuer = found.issuer }
+            if jwksURLs == nil { resolvedJWKS = found.jwksURLs }
+        }
+
+        let key = try await findKey(kid, keys: keys, urls: resolvedJWKS)
         guard key.algorithm == alg else { throw Self.invalid("The token's algorithm is not the algorithm of its key.") }
 
         let signature = try Self.decodePart(parts[2], "signature")
@@ -157,16 +189,52 @@ public actor FoxTokenVerifier {
             : try Self.verifyMlDsa44(key: key.publicKey, input: input, signature: signature)
         guard ok else { throw Self.invalid("Signature verification failed.") }
 
-        let claims = try checkClaims(try Self.parseObject(parts[1], "payload"), issuer: issuer)
+        let claims = try checkClaims(try Self.parseObject(parts[1], "payload"), issuer: resolvedIssuer)
         if let applicationId, applicationId != claims.app {
             throw FoxLoginError(status: 401, code: "wrong_application", message: "The token belongs to another application.")
         }
         return claims
     }
 
-    /// Forgets the cached key sets.
+    /// Forgets the cached key sets (and the discovery document's issuer and key sets).
     public func clearCache() {
         cache.removeAll()
+        discovered = nil
+        discoveryFailedAt = nil
+    }
+
+    /// The issuer and key sets of the discovery document at `discoveryURL`, cached for an hour;
+    /// `nil` without a `discoveryURL`, or when the document cannot be read or names a host that
+    /// is not trusted (then the built-in values are used; a failure is retried after 30 s).
+    private func discoveredDefaults() async -> Discovered? {
+        guard let base = discoveryURL else { return nil }
+        let now = clock()
+        if let discovered, now.timeIntervalSince(discovered.fetchedAt) < Self.cacheTTL {
+            return discovered
+        }
+        if let failed = discoveryFailedAt, now.timeIntervalSince(failed) < Self.unknownKidCooldown {
+            return discovered
+        }
+        var string = base.absoluteString
+        if !string.contains("/.well-known/") {
+            while string.hasSuffix("/") { string.removeLast() }
+            string += "/.well-known/foxlogin-configuration"
+        }
+        guard let url = URL(string: string) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if case let (data, response)? = try? await transport.send(request), response.statusCode == 200,
+           let document = DiscoveryDocument.parse(data),
+           document.namesOnlyTrustedHosts(trusting: [base.absoluteString]),
+           !document.jwksURIs.isEmpty {
+            let found = Discovered(issuer: document.issuer, jwksURLs: document.jwksURIs, fetchedAt: now)
+            discovered = found
+            discoveryFailedAt = nil
+            return found
+        }
+        discoveryFailedAt = now
+        return discovered
     }
 
     private func findKey(_ kid: String, keys: [String: FoxVerificationKey]?, urls: [String]) async throws -> FoxVerificationKey {

@@ -1,5 +1,14 @@
 ## Unreleased
 
+- `FOXLOGIN_BASE_URL` environment variable: the deployment root (e.g.
+  `https://api-staging.foxlogin.app`) where the discovery document is read, for `FoxLoginClient`
+  (region hosts then come from the document) and `FoxTokenVerifier` (issuer and key sets).
+  Explicit `baseURL` / `discoveryURL` options, and `issuer` / `jwksURLs` given to `verify`, win.
+  New: `foxLoginBaseURLFromEnvironment()`, `FoxTokenVerifier(discoveryURL:)`,
+  `DiscoveryDocument.parse(_:)` and `namesOnlyTrustedHosts(trusting:allowedHosts:)` are public;
+  `verify`'s `jwksURLs` and `issuer` are now optional (default from the document, else the
+  built-ins).
+
 SDK contract 0.11, client additions:
 
 - `signIn(identifier:password:)` sends `{identifier, password}`: the email, or the username where

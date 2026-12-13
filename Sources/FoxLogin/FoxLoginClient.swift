@@ -68,7 +68,11 @@ public actor FoxLoginClient {
     ///
     /// Hosts and paths come from the discovery document
     /// (`/.well-known/foxlogin-configuration`), fetched on first use from
-    /// the entry host or from `discoveryURL`. A document is used only when
+    /// the entry host or from `discoveryURL`. Without `baseURL` and
+    /// `discoveryURL`, the `FOXLOGIN_BASE_URL` environment variable (the
+    /// deployment root, e.g. `https://api-staging.foxlogin.app`) names where
+    /// the document is read, and its host is trusted; region hosts then come
+    /// from the document. A document is used only when
     /// every host it names is `https` under `foxlogin.app`, an entry of
     /// `allowedHosts` (`"auth.example.com"`, `"http://localhost"`), or the
     /// host of `baseURL`, `discoveryURL` or a `regionHosts` value. `http` is
@@ -102,8 +106,12 @@ public actor FoxLoginClient {
         var explicit = overrides.map(\.value)
         if let baseURL { explicit.append(baseURL.absoluteString) }
         if let discoveryURL { explicit.append(discoveryURL.absoluteString) }
+        // FOXLOGIN_BASE_URL names the deployment root, where the document is read; region hosts
+        // then come from the document. Explicit options win.
+        let environmentBase = baseURL == nil && discoveryURL == nil ? foxLoginBaseURLFromEnvironment() : nil
+        if let environmentBase { explicit.append(environmentBase.absoluteString) }
         self.discovery = Discovery(
-            documentURL: Discovery.documentURL(for: discoveryURL ?? self.baseURL),
+            documentURL: Discovery.documentURL(for: discoveryURL ?? environmentBase ?? self.baseURL),
             transport: transport,
             storage: storage,
             policy: HostPolicy(allowed: allowedHosts, explicit: explicit)
