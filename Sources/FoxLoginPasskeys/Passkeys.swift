@@ -162,14 +162,16 @@ extension FoxLoginFrontend {
     }
 
     /// Finishes the sign-in with the passkey's answer; stores the session
-    /// and returns the signed-in user.
+    /// and returns the signed-in user. A sign-in that still owes something
+    /// throws `requirements_pending` (see `verifyMfa`).
     @discardableResult
     public func finishPasskeyMfa(mfaToken: String, passkeyToken: String, credential: [String: JSONValue]) async throws -> FoxUser {
         let host = mfaHosts[mfaToken] ?? entryHost
         let body = FinishPasskeyRequest(mfaToken: mfaToken, passkeyToken: passkeyToken, credential: credential)
         let data = try await send("client.sign_in.mfa.passkey.verify", body: body, host: host)
-        let payload = try decoder.decode(SessionPayload.self, from: data)
         mfaHosts.removeValue(forKey: mfaToken)
+        try await rejectRequirements(data, host: host)
+        let payload = try decoder.decode(SessionPayload.self, from: data)
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
         return payload.user
     }

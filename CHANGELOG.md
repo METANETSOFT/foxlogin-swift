@@ -1,5 +1,55 @@
 ## Unreleased
 
+Flexible sign-in identifiers (email, phone or username; email may be missing):
+
+Breaking changes:
+
+- `FoxUser.email` is now `String?` (`nil` for an account without an email); the memberwise
+  `FoxUser.init` takes `email: String?`.
+- `SignInResult` has a new case `.requirements(SignInRequirements)`: a right sign-in whose
+  account still owes data, a verified identifier or a second factor. Exhaustive `switch`es need
+  the new case. Nothing is stored as signed in for it.
+- `verifyMfa` / `finishPasskeyMfa` throw `requirements_pending` (403) instead of storing a
+  restricted token; `enableTotp` / `enableSmsMfa` with an MFA token return `user == nil` then.
+- `updateProfile` can no longer change `phone`, `username` or `email` (server:
+  `409 identifier_change_required`); use the identifier change flow.
+- End users can't pick labels at sign-up (server: `400 labels_not_allowed`); set labels from
+  your backend with the secret key. The app info no longer has `label_groups`.
+- `FoxTokenVerifier.verify` refuses a token with a non-empty `req` claim with
+  `requirements_pending` (403).
+
+Additions:
+
+- `FoxUser`: `phone`, `phoneVerified`, `username`, `identifiers` (`FoxIdentifier`: id, kind,
+  value, verified, verifiedAt, primary, source, state), `frozen`, `identifierChange`.
+- `AppConfig.identifiers` (`IdentifierSettings`: email / phone / username modes, `guest`,
+  `defaultCallingCode`), `identifierMode(_:)`, `signIn.sms`; field mode `on` reads as
+  `optional`, `email` is a field key; `CustomField.offSince`.
+- `signUp(SignUpInput)` → `SignUpOutcome` (`.verificationSent(channel:)` or `.completed`),
+  `verifySignUp(_:code:)`, `startSignUp(_:country:)`, `checkSignUpCode(_:code:)`,
+  `completeSignUp(_:code:password:username:name:profile:country:)` with
+  `FoxIdentifierInput` (`.email`, `.phone`, `.username`, `.identifier`).
+- `signUpAsGuest(country:)`, `sendSignInCode(identifier:)`, `verifySignInCode(identifier:code:)`,
+  `startPasswordReset(_:redirectURL:)`, `confirmPasswordReset(_:code:password:)`,
+  `locate(_:)`, public `hostForIdentifier(_:)` and `identifierKind(_:)`.
+- Requirements: `requirementsToken`, `completeRequirements()`; `getProfile` / `updateProfile`
+  work with the requirements token.
+- Identifier management: `listIdentifiers()`, `startIdentifierChange(action:kind:identifierId:value:)`,
+  `submitOldCode`, `passkeyOptionsForChange`, `submitFactor` (`IdentifierFactor`: TOTP,
+  recovery code, passkey), `confirmIdentifierChange`, `resendIdentifierChangeCode`,
+  `cancelIdentifierChange`, `makeIdentifierPrimary`, `disputeIdentifierChange(token:)`,
+  `restoreIdentifierDispute(disputeId:factor:)`.
+- `FoxLoginErrorCode` constants (`strong_factor_required`, `link_stale`,
+  `requirements_pending`, `identifier_taken`, `identifier_change_required`, `last_identifier`,
+  `required_identifier`, `identifiers_frozen`, `labels_not_allowed`, `guest_disabled`,
+  `missing_identifier`, `plan_limit`, `custom_field_not_deletable`, `invalid_phone`,
+  `invalid_username`); `FoxLoginError.isRequirementsPending`, `isStrongFactorRequired`,
+  `requiredFactors`.
+- `FoxSessionClaims`: `phoneNumber`, `phoneNumberVerified`, `preferredUsername`,
+  `requirements`.
+- Not in this package (no secret-key client): management `createUser` / identifier endpoints /
+  `setLabels` / `links.verify`.
+
 Frontend and server entry points (SDK spec "Frontend and server split"):
 
 - New product `FoxLoginFrontend` with the core actor `FoxLoginFrontend` (configuration, sign-up

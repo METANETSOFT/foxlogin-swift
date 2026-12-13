@@ -170,13 +170,18 @@ extension FoxLoginFrontend {
     /// Turns 2FA on with the first code from the authenticator app. Returns
     /// the one-time recovery codes (empty when the application turned them
     /// off) — show them once. With `mfaToken` the waiting sign-in finishes
-    /// too: the session is stored and `user` is the signed-in user.
+    /// too: the session is stored and `user` is the signed-in user. When the
+    /// account still owes something (`status: "requirements"`), `user` is
+    /// `nil` and `requirementsToken` is set: see `completeRequirements()`.
     @discardableResult
     public func enableTotp(code: String, mfaToken: String? = nil) async throws -> TotpEnabled {
         let data = try await mfaCall("client.mfa.totp.enable", code: code, mfaToken: mfaToken)
         let r = try decoder.decode(TotpEnableResponse.self, from: data)
         var user: FoxUser?
-        if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
+        if let mfaToken, noteRequirements(data, host: mfaHosts[mfaToken] ?? entryHost) != nil {
+            // The account still owes something: not a session (see `requirementsToken`).
+            mfaHosts.removeValue(forKey: mfaToken)
+        } else if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
            let refreshToken = r.refreshToken, let expiresIn = r.expiresIn {
             let host = mfaHosts[mfaToken] ?? entryHost
             mfaHosts.removeValue(forKey: mfaToken)
@@ -274,7 +279,10 @@ extension FoxLoginFrontend {
         let data = try await mfaCall("client.mfa.sms.enable", code: code, mfaToken: mfaToken)
         let r = try decoder.decode(SmsEnableResponse.self, from: data)
         var user: FoxUser?
-        if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
+        if let mfaToken, noteRequirements(data, host: mfaHosts[mfaToken] ?? entryHost) != nil {
+            // The account still owes something: not a session (see `requirementsToken`).
+            mfaHosts.removeValue(forKey: mfaToken)
+        } else if let mfaToken, let signedIn = r.user, let accessToken = r.accessToken,
            let refreshToken = r.refreshToken, let expiresIn = r.expiresIn {
             let host = mfaHosts[mfaToken] ?? entryHost
             mfaHosts.removeValue(forKey: mfaToken)

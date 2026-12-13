@@ -85,22 +85,25 @@ try await fox.signUp(email: "a@b.com", password: "secret12", country: "DE")
 
 switch try await fox.verifySignUp(email: "a@b.com", code: "123456") {
 case .signedIn(let user):
-    print("signed in as \(user.email)")
+    print("signed in as \(user.email ?? user.username ?? user.id)") // email is optional
 case .mfaRequired(let mfaToken, _):
     // the second value lists the factors the user has: "totp", "sms", "passkey"
     // ask the user for their authenticator app's 6-digit code, then:
     let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456")
-    print("signed in as \(user.email) after MFA")
+    print("signed in as \(user.id) after MFA")
 case .mfaSetupRequired(let mfaToken, _):
     // the application requires 2FA: see "Two-factor authentication" below
     _ = try await fox.setupTotp(mfaToken: mfaToken)
+case .requirements(let owed):
+    // the account still owes data or a verified identifier: see "Requirements" below
+    print(owed.requirements)
 }
 
 // `signIn`, `verifySignUp`, `signInWithCode`, `signInWithSms` and `confirmPasswordReset` all
 // resolve to a `SignInResult`: `.signedIn(user)` (the session is stored),
 // `.mfaRequired(mfaToken:factors:)` (nothing is stored — ask the user for their code and call
-// `verifyMfa`) or `.mfaSetupRequired(mfaToken:factors:)` (the application requires 2FA and the
-// user has none yet).
+// `verifyMfa`), `.mfaSetupRequired(mfaToken:factors:)` (the application requires 2FA and the
+// user has none yet) or `.requirements(owed)` (signed in but restricted; nothing is stored).
 _ = try await fox.signIn(email: "a@b.com", password: "secret12")
 
 // Send this as `Authorization: Bearer <token>` to your backend. Refreshes
@@ -111,7 +114,7 @@ Task {
     for await state in await fox.changes() {
         switch state {
         case .signedIn(let user):
-            print("signed in as \(user.email)")
+            print("signed in as \(user.id)")
         case .signedOut:
             print("signed out")
         }
@@ -244,6 +247,92 @@ let located = try await fox.locate(username: "ece_k") // region and host of that
 located by username (when `signIn.username` is on), so the call goes to the user's region; a
 wrong or unknown username answers like a wrong password (`invalid_credentials`, 401).
 `signIn(email:password:)` keeps sending `email`.
+
+### Sign in with an email, a phone or a username
+
+A user signs in with an email address, a phone number (E.164) or a username; the email may be
+missing. `AppConfig.identifiers` says which kinds sign-up takes (`off`, `optional`,
+`required`), whether guest accounts are on and the default calling code. `FoxUser.email`,
+`phone` and `username` are optional (the primary value of each kind); `emailVerified` and
+`phoneVerified` tell whether they are verified; `identifiers` (when sent) lists every value.
+
+```swift
+// One sign-in box: email, phone or username. The SDK finds the user's region.
+_ = try await fox.signIn(identifier: typed, password: password)
+
+// Sign-up with any identifiers (at least one). Email or phone → a code is sent;
+// username only → signed in at once.
+switch try await fox.signUp(SignUpInput(phone: "+905321234567", username: "ece", password: "secret12", country: "TR")) {
+case .verificationSent(let channel): // "email" or "phone"
+    _ = try await fox.verifySignUp(.phone("+905321234567"), code: code)
+case .completed(let result):
+    print(result)
+}
+// Sign-up in steps by phone: startSignUp(.phone(…), country:), checkSignUpCode(.phone(…), code:),
+// completeSignUp(.phone(…), code:, password:); username only: completeSignUp(.username("ece"), password:, country: "TR").
+
+_ = try await fox.signUpAsGuest(country: "DE")                 // guest-… username; 403 guest_disabled when off
+try await fox.sendSignInCode(identifier: typed)                 // email code or SMS, by kind
+_ = try await fox.verifySignInCode(identifier: typed, code: code)
+try await fox.startPasswordReset(.identifier(typed))            // phone → SMS code
+_ = try await fox.confirmPasswordReset(.identifier(typed), code: code, password: newPassword)
+let region = try await fox.locate(.phone("+905321234567"))      // or .email / .username / .identifier
+let host = try await fox.hostForIdentifier(typed)
+```
+
+End users no longer pick labels at sign-up (the server answers `400 labels_not_allowed`).
+
+#### Let users choose a label
+
+Show the choices in your app, send the choice to your backend, and set it there with the
+secret key (`PUT /v1/applications/{app_id}/users/{user_id}/labels`, e.g. with a server SDK's
+`setLabels(userId, labels)`). This package has no secret-key client: never put a secret key in
+an app.
+
+#### Requirements
+
+A right sign-in can answer `.requirements(owed)` when the account still owes something:
+`data_required` (`owed.fields`, `owed.identifiers`), `verification_required` (`owed.verify`)
+or `mfa_setup_required`. Nothing is stored as signed in; the client keeps
+`owed.requirementsToken`, which works only for `getProfile`, `updateProfile`, identifier changes
+and `completeRequirements()`. Every other call and every server verifier answers
+`403 requirements_pending`.
+
+```swift
+if case .requirements(let owed) = try await fox.signIn(identifier: typed, password: password) {
+    if owed.fields.contains("name") { _ = try await fox.updateProfile(name: "Ece") }
+    for missing in owed.identifiers {   // e.g. "email"
+        let change = try await fox.startIdentifierChange(action: .add, kind: missing, value: newValue)
+        _ = try await fox.confirmIdentifierChange(changeId: change.id, code: codeFromEmail)
+    }
+    _ = try await fox.completeRequirements() // .signedIn, or .requirements again
+}
+```
+
+`verifyMfa` and `finishPasskeyMfa` throw `requirements_pending` (with `requirements_token` in
+`details`) when the second step leads to requirements; `completeRequirements()` works then too.
+
+#### Change an email, a phone or a username
+
+```swift
+let mine = try await fox.listIdentifiers() // identifiers, factors (totp, passkey, recovery codes), frozen
+let change = try await fox.startIdentifierChange(action: .change, kind: "email",
+                                                 identifierId: mine.identifiers[0].id, value: "new@b.com")
+// change.steps: old_code (code to the old value), factor (TOTP / passkey / recovery code), new_code
+_ = try await fox.submitOldCode(changeId: change.id, code: oldCode)
+_ = try await fox.submitFactor(changeId: change.id, factor: .totp(totpCode))
+// or: let p = try await fox.passkeyOptionsForChange(changeId: change.id)
+//     _ = try await fox.submitFactor(changeId: change.id, factor: .passkey(token: p.passkeyToken, credential: json))
+let done = try await fox.confirmIdentifierChange(changeId: change.id, code: newCode) // done.user, done.identifiers
+// resendIdentifierChangeCode, cancelIdentifierChange, makeIdentifierPrimary(identifierId:),
+// disputeIdentifierChange(token:) (from the notice link), restoreIdentifierDispute(disputeId:factor:)
+```
+
+Adding, changing or deleting an identifier needs an authenticator app, a passkey or recovery
+codes (`403 strong_factor_required`, `error.requiredFactors`); SMS and email codes never count.
+The first channel of an account without a verified email or phone (a guest) needs only the
+code to the new value. `updateProfile` can't change `phone`, `username` or `email` any more
+(`409 identifier_change_required`).
 
 ### Only some countries (IP check)
 
@@ -486,6 +575,12 @@ do {
 }
 ```
 
+`FoxLoginErrorCode` names the codes of identifiers and requirements: `strongFactorRequired`
+(403, `details["factors"]`), `linkStale` (410), `requirementsPending` (403), `identifierTaken`,
+`identifierChangeRequired`, `lastIdentifier`, `requiredIdentifier` (409), `identifiersFrozen`
+(423), `labelsNotAllowed` (400), `guestDisabled` (403), `missingIdentifier` (400), `planLimit`
+(402), `customFieldNotDeletable` (422), `invalidPhone`, `invalidUsername`.
+
 ### Hosts and paths (discovery)
 
 The SDK does not hard-code where an operation lives. On first use it reads the deployment's
@@ -592,6 +687,11 @@ try FoxTokenVerifier.requireFreshAuth(claims, maxAge: 300, mfa: true) // throws 
 - Then `iss` (`https://api.foxlogin.app`), `exp` and `nbf` (60 s leeway), `sub` and, when given,
   `applicationId` (`wrong_application`). Failures throw `FoxLoginError` with status 401 and code
   `invalid_token`; a key set that cannot be fetched gives `jwks_fetch_failed`.
+- A restricted token of a sign-in that still has requirements (a non-empty `req` claim) is
+  never a signed-in user: `verify` throws `requirements_pending` (403,
+  `details["requirements"]`).
+- `email` / `emailVerified` are `nil` for a user without an email; with identifier claims on,
+  `phoneNumber`, `phoneNumberVerified` and `preferredUsername` are set.
 - Verification uses only public keys. Secret keys (`sk_live_…`) and organization API keys
   (`fk_live_…`) are server-only: never put them in an iOS or macOS app.
 - Always verify locally. The Management API's `POST /v1/applications/{appId}/tokens/verify`

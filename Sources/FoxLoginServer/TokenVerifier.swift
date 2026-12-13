@@ -63,8 +63,20 @@ public struct FoxSessionClaims: Sendable, Equatable {
     /// Whether a second factor was used.
     public let mfa: Bool
     public let mfaTime: Int?
+    /// Absent when the user has no email.
     public let email: String?
     public let emailVerified: Bool?
+    /// The primary phone number (E.164), when the application puts
+    /// identifier claims in tokens.
+    public let phoneNumber: String?
+    public let phoneNumberVerified: Bool?
+    /// The primary username, when the application puts identifier claims
+    /// in tokens.
+    public let preferredUsername: String?
+    /// The open requirements of a restricted sign-in (`req`). `verify`
+    /// never returns claims with a non-empty list: it throws
+    /// `requirements_pending` (403).
+    public let requirements: [String]
     /// Every claim as sent.
     public let raw: [String: JSONValue]
 }
@@ -192,6 +204,15 @@ public actor FoxTokenVerifier {
         let claims = try checkClaims(try Self.parseObject(parts[1], "payload"), issuer: resolvedIssuer)
         if let applicationId, applicationId != claims.app {
             throw FoxLoginError(status: 401, code: "wrong_application", message: "The token belongs to another application.")
+        }
+        if !claims.requirements.isEmpty {
+            // A restricted token of a sign-in that still owes something is never a signed-in user.
+            throw FoxLoginError(
+                status: 403,
+                code: FoxLoginErrorCode.requirementsPending,
+                message: "This sign-in still has requirements to meet; the token only works for meeting them.",
+                details: ["requirements": .array(claims.requirements.map { JSONValue.string($0) })]
+            )
         }
         return claims
     }
@@ -410,11 +431,24 @@ public actor FoxTokenVerifier {
         if case .array(let items)? = p["amr"] {
             amr = items.compactMap { if case .string(let s) = $0 { return s }; return nil }
         }
+        var req: [String] = []
+        switch p["req"] {
+        case .array(let items)?:
+            req = items.compactMap { if case .string(let s) = $0 { return s }; return nil }
+            // Something unreadable in the list still restricts the token.
+            if req.isEmpty && !items.isEmpty { req = ["unknown"] }
+        case .string(let one)? where !one.isEmpty:
+            req = [one]
+        default:
+            break
+        }
         return FoxSessionClaims(
             iss: iss, sub: sub, rgn: str("rgn"), app: str("app"), sid: str("sid"), labels: labels,
             iat: Self.integer(p["iat"]), exp: exp, amr: amr, authTime: Self.integer(p["auth_time"]),
             mfa: bool("mfa") ?? false, mfaTime: Self.integer(p["mfa_time"]), email: str("email"),
-            emailVerified: bool("email_verified"), raw: p
+            emailVerified: bool("email_verified"), phoneNumber: str("phone_number"),
+            phoneNumberVerified: bool("phone_number_verified"), preferredUsername: str("preferred_username"),
+            requirements: req, raw: p
         )
     }
 

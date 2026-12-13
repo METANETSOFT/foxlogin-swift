@@ -1,11 +1,88 @@
 import Foundation
 
+/// One sign-in identifier of a user (an email address, a phone number in
+/// E.164 or a username), from `listIdentifiers()` and `FoxUser.identifiers`.
+public struct FoxIdentifier: Codable, Sendable, Equatable {
+    public let id: String
+    /// `email`, `phone` or `username`.
+    public let kind: String
+    public let value: String
+    public let verified: Bool
+    /// When the value was verified (RFC 3339); `nil` when it is not.
+    public let verifiedAt: String?
+    /// Whether this is the primary value of its kind.
+    public let primary: Bool
+    /// `user`, `owner`, `social`, `import` or `guest`.
+    public let source: String?
+    /// `active`, `pending` or `quarantined`.
+    public let state: String?
+    public let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case value
+        case verified
+        case verifiedAt = "verified_at"
+        case primary
+        case source
+        case state
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        kind: String,
+        value: String,
+        verified: Bool,
+        verifiedAt: String? = nil,
+        primary: Bool,
+        source: String? = nil,
+        state: String? = nil,
+        createdAt: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.value = value
+        self.verified = verified
+        self.verifiedAt = verifiedAt
+        self.primary = primary
+        self.source = source
+        self.state = state
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(String.self, forKey: .kind)
+        value = try c.decode(String.self, forKey: .value)
+        verifiedAt = try c.decodeIfPresent(String.self, forKey: .verifiedAt)
+        verified = try c.decodeIfPresent(Bool.self, forKey: .verified) ?? (verifiedAt != nil)
+        primary = try c.decodeIfPresent(Bool.self, forKey: .primary) ?? false
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+}
+
 /// A Fox Login end user.
+///
+/// A user signs in with an email address, a phone number or a username;
+/// each of them may be missing (`email` is `nil` for an account without
+/// one). `email`, `phone` and `username` are the primary value of each kind;
+/// `identifiers` (when the server sends it) lists every value.
 public struct FoxUser: Codable, Sendable, Equatable {
     public let id: String
     public let region: String
-    public let email: String
+    /// The primary email; `nil` when the account has none.
+    public let email: String?
     public let emailVerified: Bool
+    /// The primary phone number (E.164); `nil` when the account has none.
+    public let phone: String?
+    public let phoneVerified: Bool
+    /// The primary username; `nil` when the account has none.
+    public let username: String?
     public let name: String?
     public let country: String
     public let status: String
@@ -18,12 +95,22 @@ public struct FoxUser: Codable, Sendable, Equatable {
     /// Values of the application's user fields (username, phone, custom
     /// fields…), or `nil` when the user has none.
     public let profile: [String: JSONValue]?
+    /// Every sign-in identifier, when the server sends them.
+    public let identifiers: [FoxIdentifier]?
+    /// Whether identifier changes are frozen (a disputed change); `nil`
+    /// when the server did not say.
+    public let frozen: Bool?
+    /// A pending identifier change (management API user object); opaque.
+    public let identifierChange: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case id
         case region
         case email
         case emailVerified = "email_verified"
+        case phone
+        case phoneVerified = "phone_verified"
+        case username
         case name
         case country
         case status
@@ -31,12 +118,15 @@ public struct FoxUser: Codable, Sendable, Equatable {
         case createdAt = "created_at"
         case lastSignInAt = "last_sign_in_at"
         case profile
+        case identifiers
+        case frozen
+        case identifierChange = "identifier_change"
     }
 
     public init(
         id: String,
         region: String,
-        email: String,
+        email: String?,
         emailVerified: Bool,
         name: String?,
         country: String,
@@ -44,12 +134,21 @@ public struct FoxUser: Codable, Sendable, Equatable {
         labels: [String: JSONValue],
         createdAt: String,
         lastSignInAt: String?,
-        profile: [String: JSONValue]? = nil
+        profile: [String: JSONValue]? = nil,
+        phone: String? = nil,
+        phoneVerified: Bool = false,
+        username: String? = nil,
+        identifiers: [FoxIdentifier]? = nil,
+        frozen: Bool? = nil,
+        identifierChange: JSONValue? = nil
     ) {
         self.id = id
         self.region = region
         self.email = email
         self.emailVerified = emailVerified
+        self.phone = phone
+        self.phoneVerified = phoneVerified
+        self.username = username
         self.name = name
         self.country = country
         self.status = status
@@ -57,6 +156,30 @@ public struct FoxUser: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.lastSignInAt = lastSignInAt
         self.profile = profile
+        self.identifiers = identifiers
+        self.frozen = frozen
+        self.identifierChange = identifierChange
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        region = try c.decodeIfPresent(String.self, forKey: .region) ?? ""
+        email = try c.decodeIfPresent(String.self, forKey: .email)
+        emailVerified = try c.decodeIfPresent(Bool.self, forKey: .emailVerified) ?? false
+        phone = try c.decodeIfPresent(String.self, forKey: .phone)
+        phoneVerified = try c.decodeIfPresent(Bool.self, forKey: .phoneVerified) ?? false
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        country = try c.decodeIfPresent(String.self, forKey: .country) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        labels = try c.decodeIfPresent([String: JSONValue].self, forKey: .labels) ?? [:]
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        lastSignInAt = try c.decodeIfPresent(String.self, forKey: .lastSignInAt)
+        profile = try c.decodeIfPresent([String: JSONValue].self, forKey: .profile)
+        identifiers = try c.decodeIfPresent([FoxIdentifier].self, forKey: .identifiers)
+        frozen = try c.decodeIfPresent(Bool.self, forKey: .frozen)
+        identifierChange = try c.decodeIfPresent(JSONValue.self, forKey: .identifierChange)
     }
 
     /// The label `key` when it has a single value; `nil` when the user does
@@ -135,6 +258,104 @@ public enum SignInResult: Sendable, Equatable {
     /// signs in (or `setupSmsMfa` / `enableSmsMfa`). `factors` lists what
     /// the user may set up.
     case mfaSetupRequired(mfaToken: String, factors: [String] = [])
+    /// The sign-in is right but the account still owes something before it
+    /// is a full session (`status: "requirements"`): missing user fields
+    /// (`data_required`), a required identifier missing or unverified
+    /// (`verification_required`), or a second factor to set up
+    /// (`mfa_setup_required`). Nothing is stored as signed in; the client
+    /// keeps `requirementsToken`, which works only for `getProfile`,
+    /// `updateProfile`, identifier changes and `completeRequirements()`.
+    case requirements(SignInRequirements)
+}
+
+/// What a sign-in with `status: "requirements"` still owes.
+public struct SignInRequirements: Sendable, Equatable {
+    /// One identifier value the account has to verify.
+    public struct PendingVerification: Codable, Sendable, Equatable {
+        public let id: String
+        public let kind: String
+        public let value: String
+
+        public init(id: String, kind: String, value: String) {
+            self.id = id
+            self.kind = kind
+            self.value = value
+        }
+    }
+
+    /// `data_required`, `mfa_setup_required` and/or `verification_required`.
+    public let requirements: [String]
+    /// The required user fields that are missing (`data_required`).
+    public let fields: [String]
+    /// The required identifier kinds (`email`, `phone`, `username`) the
+    /// account has none of (`data_required`).
+    public let identifiers: [String]
+    /// Values to verify (`verification_required`).
+    public let verify: [PendingVerification]
+    /// The whole `details` object as sent.
+    public let details: [String: JSONValue]
+    /// The restricted token: send it as `Authorization: Bearer` to the
+    /// calls that meet the requirements (the SDK does this by itself).
+    public let requirementsToken: String
+    /// Seconds the restricted token is valid.
+    public let expiresIn: Int?
+    /// The account, when the server sent it.
+    public let user: FoxUser?
+
+    public init(
+        requirements: [String],
+        fields: [String] = [],
+        identifiers: [String] = [],
+        verify: [PendingVerification] = [],
+        details: [String: JSONValue] = [:],
+        requirementsToken: String,
+        expiresIn: Int? = nil,
+        user: FoxUser? = nil
+    ) {
+        self.requirements = requirements
+        self.fields = fields
+        self.identifiers = identifiers
+        self.verify = verify
+        self.details = details
+        self.requirementsToken = requirementsToken
+        self.expiresIn = expiresIn
+        self.user = user
+    }
+}
+
+/// The answer of `signUp(_:)` with explicit identifiers: a code was sent
+/// (`verification_sent`, by `email` or `phone` — finish with
+/// `verifySignUp(_:code:)`), or a username-only sign-up signed in at once.
+public enum SignUpOutcome: Sendable, Equatable {
+    case verificationSent(channel: String)
+    case completed(SignInResult)
+}
+
+/// How a call names the account: an `email`, a `phone` (E.164), a
+/// `username`, or what the user typed in a sign-in box (`identifier`: the
+/// server decides which kind it is).
+public enum FoxIdentifierInput: Sendable, Equatable {
+    case email(String)
+    case phone(String)
+    case username(String)
+    case identifier(String)
+
+    /// The body key the server reads: `email`, `phone`, `username` or `identifier`.
+    public var key: String {
+        switch self {
+        case .email: return "email"
+        case .phone: return "phone"
+        case .username: return "username"
+        case .identifier: return "identifier"
+        }
+    }
+
+    /// The value as given.
+    public var value: String {
+        switch self {
+        case .email(let v), .phone(let v), .username(let v), .identifier(let v): return v
+        }
+    }
 }
 
 /// The answer of `checkIp()`: the visitor's IP country (`nil` when unknown)
@@ -162,10 +383,25 @@ public struct IpCheck: Codable, Sendable, Equatable {
 }
 
 /// Whether a user field is shown at sign-up (`mode`: `off`, `optional` or
-/// `required`) and whether the user may change it later.
+/// `required`; the server's alias `on` reads as `optional`) and whether the
+/// user may change it later. `email` is a field too.
 public struct FieldRule: Codable, Sendable, Equatable {
     public let mode: String
     public let editable: Bool
+}
+
+extension FieldRule {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .mode))
+        editable = try c.decodeIfPresent(Bool.self, forKey: .editable) ?? true
+    }
+}
+
+/// `on` → `optional`; a missing mode → `off`.
+func normalizeFieldMode(_ mode: String?) -> String {
+    guard let mode, !mode.isEmpty else { return "off" }
+    return mode == "on" ? "optional" : mode
 }
 
 /// An application-defined user field. `type` is `text`, `number`, `date`,
@@ -177,6 +413,33 @@ public struct CustomField: Codable, Sendable, Equatable {
     public let mode: String
     public let editable: Bool
     public let options: [String]?
+    /// When the field was turned off (RFC 3339), `nil` while it is on. A
+    /// custom field can be deleted only after it has been off for 30 days
+    /// (else `422 custom_field_not_deletable`).
+    public let offSince: String?
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case label
+        case type
+        case mode
+        case editable
+        case options
+        case offSince = "off_since"
+    }
+}
+
+extension CustomField {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? key
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? "text"
+        mode = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .mode))
+        editable = try c.decodeIfPresent(Bool.self, forKey: .editable) ?? true
+        options = try c.decodeIfPresent([String].self, forKey: .options)
+        offSince = try c.decodeIfPresent(String.self, forKey: .offSince)
+    }
 }
 
 /// The public configuration of an application, from `getAppConfig()`:
@@ -192,12 +455,54 @@ public struct AppConfig: Codable, Sendable, Equatable {
         /// email (`signIn(identifier:password:)`); `nil` on servers before
         /// contract 0.11.
         public let username: Bool?
+        /// SMS sign-in (the phone number is an identifier); `nil` on older servers.
+        public let sms: Bool?
 
         enum CodingKeys: String, CodingKey {
             case password
             case emailCode = "email_code"
             case magicLink = "magic_link"
             case username
+            case sms
+        }
+    }
+
+    /// Which identifiers sign-up takes and how (`GET /v1/client/app`
+    /// `identifiers`): `email`, `phone` and `username` are `off`, `optional`
+    /// or `required`; `guest` is whether `signUpAsGuest` works;
+    /// `defaultCallingCode` (digits, e.g. `"90"`) turns a national number
+    /// typed in the sign-in box into `+<code>…`.
+    public struct IdentifierSettings: Codable, Sendable, Equatable {
+        public let email: String
+        public let phone: String
+        public let username: String
+        public let guest: Bool
+        public let defaultCallingCode: String?
+
+        enum CodingKeys: String, CodingKey {
+            case email
+            case phone
+            case username
+            case guest
+            case defaultCallingCode = "default_calling_code"
+        }
+
+        public init(email: String, phone: String, username: String, guest: Bool, defaultCallingCode: String? = nil) {
+            self.email = email
+            self.phone = phone
+            self.username = username
+            self.guest = guest
+            self.defaultCallingCode = defaultCallingCode
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            email = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .email))
+            phone = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .phone))
+            username = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .username))
+            guest = try c.decodeIfPresent(Bool.self, forKey: .guest) ?? false
+            let code = try c.decodeIfPresent(String.self, forKey: .defaultCallingCode)
+            defaultCallingCode = (code?.isEmpty ?? true) ? nil : code
         }
     }
 
@@ -262,6 +567,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public let passwordReset: PasswordResetSettings?
     /// Whether passkeys are on; `nil` on servers before contract 0.10.
     public let passkeys: PasskeySettings?
+    /// Which identifiers sign-up takes, guests and the default calling
+    /// code; `nil` on servers before flexible identifiers (email only).
+    public let identifiers: IdentifierSettings?
 
     /// `public` or `invitation_only`.
     public var signUpMode: String { signUp?.mode ?? "public" }
@@ -301,6 +609,23 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case signUp = "sign_up"
         case passwordReset = "password_reset"
         case passkeys
+        case identifiers
+    }
+
+    /// `off`, `optional` or `required` for `email`, `phone` or `username`:
+    /// from `identifiers`, else the user fields (an older server: email is
+    /// required).
+    public func identifierMode(_ kind: String) -> String {
+        if let identifiers {
+            switch kind {
+            case "email": return identifiers.email
+            case "phone": return identifiers.phone
+            case "username": return identifiers.username
+            default: return "off"
+            }
+        }
+        if kind == "email" { return userFields.fields["email"]?.mode ?? "required" }
+        return fieldMode(kind)
     }
 
     /// `off`, `optional` or `required` for a built-in or custom field;
@@ -335,20 +660,29 @@ package struct SessionPayload: Decodable {
     }
 }
 
-/// The raw wire shape of a sign-in response: either a `SessionPayload`, or
-/// `{"status":"mfa_required" | "mfa_setup_required","mfa_token":...,"factors":[...]}`.
-enum SignInResponsePayload: Decodable {
+/// The raw wire shape of a sign-in response: either a `SessionPayload`,
+/// `{"status":"mfa_required" | "mfa_setup_required","mfa_token":...,"factors":[...]}`,
+/// or a restricted session with `{"status":"requirements","requirements":[…],
+/// "details":{…},"requirements_token":…}`.
+package enum SignInResponsePayload: Decodable {
     case mfaRequired(mfaToken: String, factors: [String])
     case mfaSetupRequired(mfaToken: String, factors: [String])
+    case requirements(SignInRequirements)
     case session(SessionPayload)
 
     private enum CodingKeys: String, CodingKey {
         case status
         case mfaToken = "mfa_token"
         case factors
+        case requirements
+        case details
+        case requirementsToken = "requirements_token"
+        case accessToken = "access_token"
+        case expiresIn = "expires_in"
+        case user
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let status = try container.decodeIfPresent(String.self, forKey: .status)
         let factors: [String]? = try? container.decodeIfPresent([String].self, forKey: .factors)
@@ -356,9 +690,49 @@ enum SignInResponsePayload: Decodable {
             self = .mfaRequired(mfaToken: try container.decode(String.self, forKey: .mfaToken), factors: factors ?? [])
         } else if status == "mfa_setup_required" {
             self = .mfaSetupRequired(mfaToken: try container.decode(String.self, forKey: .mfaToken), factors: factors ?? [])
+        } else if status == "requirements" {
+            let list = (try? container.decodeIfPresent([String].self, forKey: .requirements)) ?? []
+            let details = (try? container.decodeIfPresent([String: JSONValue].self, forKey: .details)) ?? [:]
+            let token = try container.decodeIfPresent(String.self, forKey: .requirementsToken)
+                ?? container.decode(String.self, forKey: .accessToken)
+            let expiresIn = try? container.decodeIfPresent(Int.self, forKey: .expiresIn)
+            let user = try? container.decodeIfPresent(FoxUser.self, forKey: .user)
+            self = .requirements(Self.owed(list: list, details: details, token: token, expiresIn: expiresIn, user: user))
         } else {
             self = .session(try SessionPayload(from: decoder))
         }
+    }
+
+    /// Reads `details` (`fields`, `identifiers`, `verify`) into `SignInRequirements`.
+    package static func owed(
+        list: [String],
+        details: [String: JSONValue],
+        token: String,
+        expiresIn: Int?,
+        user: FoxUser?
+    ) -> SignInRequirements {
+        func strings(_ key: String) -> [String] {
+            guard case .array(let items)? = details[key] else { return [] }
+            return items.compactMap { $0.stringValue }
+        }
+        var verify: [SignInRequirements.PendingVerification] = []
+        if case .array(let items)? = details["verify"] {
+            for item in items {
+                guard case .object(let o) = item,
+                      let id = o["id"]?.stringValue, let kind = o["kind"]?.stringValue else { continue }
+                verify.append(.init(id: id, kind: kind, value: o["value"]?.stringValue ?? ""))
+            }
+        }
+        return SignInRequirements(
+            requirements: list,
+            fields: strings("fields"),
+            identifiers: strings("identifiers"),
+            verify: verify,
+            details: details,
+            requirementsToken: token,
+            expiresIn: expiresIn,
+            user: user
+        )
     }
 }
 
@@ -459,6 +833,53 @@ struct VerifySignUpRequest: Encodable {
 struct SignInRequest: Encodable {
     let email: String
     let password: String
+}
+
+struct IdentifierRequest: Encodable {
+    let identifier: String
+}
+
+struct IdentifierCodeRequest: Encodable {
+    let identifier: String
+    let code: String
+}
+
+/// `{"status": "verification_sent", "channel": "email" | "phone"}`.
+struct ChannelStatusResponse: Decodable {
+    let status: String?
+    let channel: String?
+}
+
+/// The input of `signUp(_:)`: at least one of `email`, `phone` (E.164) and
+/// `username`, plus the country (the account's region). `password` is
+/// optional where the application allows accounts without one. `profile`
+/// holds the application's other user fields.
+public struct SignUpInput: Sendable, Equatable {
+    public var email: String?
+    public var phone: String?
+    public var username: String?
+    public var password: String?
+    public var country: String
+    public var name: String?
+    public var profile: [String: JSONValue]?
+
+    public init(
+        email: String? = nil,
+        phone: String? = nil,
+        username: String? = nil,
+        password: String? = nil,
+        country: String,
+        name: String? = nil,
+        profile: [String: JSONValue]? = nil
+    ) {
+        self.email = email
+        self.phone = phone
+        self.username = username
+        self.password = password
+        self.country = country
+        self.name = name
+        self.profile = profile
+    }
 }
 
 struct IdentifierSignInRequest: Encodable {

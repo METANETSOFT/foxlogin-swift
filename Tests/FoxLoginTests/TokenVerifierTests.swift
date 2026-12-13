@@ -254,6 +254,38 @@ final class TokenVerifierTests: XCTestCase {
         try FoxTokenVerifier.requireFreshAuth(mfa, mfa: true)
         XCTAssertThrowsError(try FoxTokenVerifier.requireFreshAuth(mfa, mfaMaxAge: 300))
     }
+
+    // Flexible identifiers: a restricted (requirements) token is never a signed-in user.
+    func testARequirementsTokenIsRefusedWithRequirementsPending() async throws {
+        let restricted = try token("EdDSA", Self.edKid, claims: Self.claims(["req": ["data_required", "verification_required"]]))
+        let e = await refused(restricted)
+        XCTAssertEqual(e.status, 403)
+        XCTAssertEqual(e.code, FoxLoginErrorCode.requirementsPending)
+        XCTAssertTrue(e.isRequirementsPending)
+        XCTAssertEqual(e.details["requirements"], .array([.string("data_required"), .string("verification_required")]))
+
+        // An empty list is a full session.
+        let full = try await FoxTokenVerifier().verify(
+            try token("EdDSA", Self.edKid, claims: Self.claims(["req": [String]()])), keys: keys)
+        XCTAssertEqual(full.requirements, [])
+    }
+
+    func testIdentifierClaimsAreOptional() async throws {
+        let verifier = FoxTokenVerifier()
+        let noEmail = try await verifier.verify(try token("EdDSA", Self.edKid), keys: keys)
+        XCTAssertNil(noEmail.email)
+        XCTAssertNil(noEmail.emailVerified)
+        XCTAssertNil(noEmail.phoneNumber)
+        XCTAssertNil(noEmail.preferredUsername)
+
+        let all = try await verifier.verify(try token("EdDSA", Self.edKid, claims: Self.claims([
+            "phone_number": "+905321234567", "phone_number_verified": true, "preferred_username": "ece",
+        ])), keys: keys)
+        XCTAssertEqual(all.phoneNumber, "+905321234567")
+        XCTAssertEqual(all.phoneNumberVerified, true)
+        XCTAssertEqual(all.preferredUsername, "ece")
+        XCTAssertNil(all.email)
+    }
 }
 
 /// A settable clock for the cache tests.
