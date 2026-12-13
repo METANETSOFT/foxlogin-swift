@@ -179,6 +179,22 @@ let result = try await fox.signInWithSms(phone: "+905321234567", code: "123456")
 
 The code is sent from (and checked at) the region of the user with that number.
 
+### Sign in with a username
+
+```swift
+// When the application lets users sign in with their username (`sign_in.username`):
+let app = try await fox.getAppConfig()
+if app.signIn.username == true {
+    _ = try await fox.signIn(identifier: "ece_k", password: "secret12") // or an email address
+}
+let located = try await fox.locate(username: "ece_k") // region and host of that user
+```
+
+`signIn(identifier:password:)` sends `{identifier, password}`. An identifier without `@` is
+located by username (when `signIn.username` is on), so the call goes to the user's region; a
+wrong or unknown username answers like a wrong password (`invalid_credentials`, 401).
+`signIn(email:password:)` keeps sending `email`.
+
 ### Only some countries (IP check)
 
 ```swift
@@ -374,9 +390,9 @@ let user = try await fox.finishPasskeyMfa(mfaToken: mfaToken, passkeyToken: step
 ### Application settings
 
 `getAppConfig()` also says which of these the application uses: `signIn.magicLink`,
-`enabledProviders`, `signUpMode` (`public` or `invitation_only`), `passwordResetMethod` (`code`
-or `link`) and `passkeys` (`enabled`, `rpId`). Older servers leave them out; the computed values
-then fall back to `public`, `code`, and Google as the only possible provider.
+`signIn.username`, `enabledProviders`, `signUpMode` (`public` or `invitation_only`),
+`passwordResetMethod` (`code` or `link`) and `passkeys` (`enabled`, `rpId`). Older servers leave
+them out; the computed values then fall back to `public`, `code`, and Google as the only possible provider.
 
 ### Sign-up fields
 
@@ -519,6 +535,17 @@ try FoxTokenVerifier.requireFreshAuth(claims, maxAge: 300, mfa: true) // throws 
   `invalid_token`; a key set that cannot be fetched gives `jwks_fetch_failed`.
 - Verification uses only public keys. Secret keys (`sk_live_…`) and organization API keys
   (`fk_live_…`) are server-only: never put them in an iOS or macOS app.
+- Always verify locally. The Management API's `POST /v1/applications/{appId}/tokens/verify`
+  (API key with `users:read`, server only; refused with `secret_key_in_browser` from a browser
+  or app) is a fallback for platforms that cannot check an algorithm themselves; this package
+  checks both, so it does not wrap that call. Like local verification, it does not check session
+  revocation.
+
+## For AI agents
+
+An AI agent can open a Fox Login account by itself: start with the MCP server at
+`https://api.foxlogin.app/mcp` (tool `create_account`, no key needed). A person claims the
+organization later from the dashboard. This SDK adds nothing for that.
 
 ## Platform notes
 

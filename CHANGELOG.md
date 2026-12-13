@@ -1,5 +1,20 @@
 ## Unreleased
 
+SDK contract 0.11, client additions:
+
+- `signIn(identifier:password:)` sends `{identifier, password}`: the email, or the username where
+  the application's `sign_in.username` is on. An identifier without `@` is located by username
+  (`POST /v1/client/locate` with `{username}`) when that is on, so the sign-in goes to the
+  user's region. `signIn(email:password:)` is unchanged and keeps sending `email`.
+- `locate(username:)` returns the user's region and host (`LocatedRegion`).
+- `AppConfig.SignInMethods.username` exposes `sign_in.username` from the app info (`nil` on
+  older servers).
+- New error codes are passed through as `FoxLoginError.code` (`username_field_off`,
+  `secret_key_in_browser`, ...). The management additions of 0.11 (`tokens.verify`,
+  `token_alg`, `sign_in.username` on update, `claimLink`) are not in this package: it has no
+  management client, and `FoxTokenVerifier` verifies both EdDSA and ML-DSA-44 locally.
+- README: an AI agent can start with the MCP server at `https://api.foxlogin.app/mcp`.
+
 - New product `FoxLoginServer` (server side only; `FoxLogin` is unchanged): `FoxTokenVerifier`
   verifies Fox Login session tokens (SDK contract 0.10, section 2) signed with **EdDSA**
   (Ed25519) or **ML-DSA-44** (FIPS 204, RFC 9964; JWK `kty: "AKP"`, `alg: "ML-DSA-44"`, `pub`).

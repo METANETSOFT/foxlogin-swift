@@ -213,11 +213,16 @@ public struct AppConfig: Codable, Sendable, Equatable {
         public let emailCode: Bool
         /// Sign-in with an emailed link (`sendMagicLink`); `nil` on older servers.
         public let magicLink: Bool?
+        /// Whether users can sign in with their username instead of their
+        /// email (`signIn(identifier:password:)`); `nil` on servers before
+        /// contract 0.11.
+        public let username: Bool?
 
         enum CodingKeys: String, CodingKey {
             case password
             case emailCode = "email_code"
             case magicLink = "magic_link"
+            case username
         }
     }
 
@@ -494,6 +499,19 @@ struct LocateResponse: Decodable {
     let host: String
 }
 
+/// The region of a user and its host, from `locate(username:)`.
+public struct LocatedRegion: Sendable, Equatable {
+    /// `EU`, `TR`, ...
+    public let region: String
+    /// The region's host, e.g. `https://tr.auth.foxlogin.app`.
+    public let host: String
+
+    public init(region: String, host: String) {
+        self.region = region
+        self.host = host
+    }
+}
+
 // MARK: - Request bodies
 
 struct SignUpRequest: Encodable {
@@ -581,6 +599,15 @@ struct VerifySignUpRequest: Encodable {
 struct SignInRequest: Encodable {
     let email: String
     let password: String
+}
+
+struct IdentifierSignInRequest: Encodable {
+    let identifier: String
+    let password: String
+}
+
+struct UsernameRequest: Encodable {
+    let username: String
 }
 
 struct RefreshRequest: Encodable {

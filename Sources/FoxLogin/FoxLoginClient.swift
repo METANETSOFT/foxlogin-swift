@@ -248,10 +248,35 @@ public actor FoxLoginClient {
     /// address has an account.
     private func hostForEmail(_ email: String) async throws -> String {
         let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return try await locatedHost(key: key, body: EmailRequest(email: email))
+    }
+
+    /// The region host of the user with this phone number (SMS sign-in).
+    /// Asks Fox Login once per number and caches it; falls back to the entry
+    /// host on servers without `locate`.
+    private func hostForPhone(_ phone: String) async throws -> String {
+        let key = "phone:\(normalizePhone(phone) ?? phone.trimmingCharacters(in: .whitespacesAndNewlines))"
+        return try await locatedHost(key: key, body: PhoneRequest(phone: phone))
+    }
+
+    /// The region host where `identifier` signs in with a password: by
+    /// username when it has no `@` and the application's
+    /// `sign_in.username` is on, else by email.
+    private func hostForIdentifier(_ identifier: String) async throws -> String {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.contains("@"), (try? await getAppConfig())?.signIn.username == true {
+            return try await locatedHost(key: "username:\(trimmed.lowercased())", body: UsernameRequest(username: trimmed))
+        }
+        return try await hostForEmail(trimmed)
+    }
+
+    /// Asks `locate` once per `key` and caches the host; the entry host on
+    /// servers without `locate` (single region).
+    private func locatedHost<Body: Encodable>(key: String, body: Body) async throws -> String {
         if let known = emailHosts[key] { return known }
         let located: LocateResponse
         do {
-            let data = try await send("client.locate", body: EmailRequest(email: email))
+            let data = try await send("client.locate", body: body)
             located = try decoder.decode(LocateResponse.self, from: data)
         } catch let error as FoxLoginError where error.code == "rate_limited" || error.code == "invalid_publishable_key" {
             throw error
@@ -263,24 +288,20 @@ public actor FoxLoginClient {
         return host
     }
 
-    /// The region host of the user with this phone number (SMS sign-in).
-    /// Asks Fox Login once per number and caches it; falls back to the entry
-    /// host on servers without `locate`.
-    private func hostForPhone(_ phone: String) async throws -> String {
-        let key = "phone:\(normalizePhone(phone) ?? phone.trimmingCharacters(in: .whitespacesAndNewlines))"
-        if let known = emailHosts[key] { return known }
+    /// The region (and its host) of the user with this username, from
+    /// `POST /v1/client/locate`. Fox Login answers without telling whether
+    /// the username exists. `signIn(identifier:password:)` does this by
+    /// itself; call it only to show or pick the region yourself.
+    public func locate(username: String) async throws -> LocatedRegion {
+        let data = try await send("client.locate", body: UsernameRequest(username: username))
         let located: LocateResponse
         do {
-            let data = try await send("client.locate", body: PhoneRequest(phone: phone))
             located = try decoder.decode(LocateResponse.self, from: data)
-        } catch let error as FoxLoginError where error.code == "rate_limited" || error.code == "invalid_publishable_key" {
-            throw error
         } catch {
-            return entryHost
+            throw FoxLoginError(status: 0, code: "invalid_response", message: "Could not read the region: \(error)")
         }
         let host = hostOverrides[located.region.uppercased()] ?? Self.stripTrailingSlash(located.host)
-        emailHosts[key] = host
-        return host
+        return LocatedRegion(region: located.region, host: host)
     }
 
     /// Host of the region the signed-in account lives in: every call after
@@ -615,6 +636,18 @@ public actor FoxLoginClient {
     public func signIn(email: String, password: String) async throws -> SignInResult {
         let host = try await hostForEmail(email)
         return try await completeSignIn("client.sign_in", body: SignInRequest(email: email, password: password), host: host)
+    }
+
+    /// Signs in with an email address or, where the application's
+    /// `sign_in.username` is on (`AppConfig.signIn.username`), a username
+    /// (sends `{identifier, password}`). An identifier without `@` is
+    /// located by username when that is on, so the call goes to the user's
+    /// region. A wrong or unknown username answers like a wrong password
+    /// (`401 invalid_credentials`). Resolves like `signIn(email:password:)`.
+    @discardableResult
+    public func signIn(identifier: String, password: String) async throws -> SignInResult {
+        let host = try await hostForIdentifier(identifier)
+        return try await completeSignIn("client.sign_in", body: IdentifierSignInRequest(identifier: identifier, password: password), host: host)
     }
 
     /// Finishes a sign-in that returned `.mfaRequired`: a 6-digit TOTP code
