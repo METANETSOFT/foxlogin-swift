@@ -73,9 +73,10 @@ public struct IdentifierList: Decodable, Sendable, Equatable {
 
 /// An identifier change in progress (`POST /v1/client/identifiers/changes`).
 public struct IdentifierChange: Decodable, Sendable, Equatable {
-    /// One step of the change: `old_code` (a code to the value being
-    /// changed), `factor` (TOTP, passkey or recovery code) or `new_code` (a
-    /// code to the new value), and whether it is done.
+    /// One step of the change: `factor` (TOTP, passkey or recovery code) or
+    /// `new_code` (a code to the new value), and whether it is done.
+    /// `old_code` (a code to the value being changed) appears only on legacy
+    /// changes started before 2026-12-15.
     public struct Step: Decodable, Sendable, Equatable {
         public let step: String
         public let done: Bool
@@ -233,9 +234,10 @@ extension FoxLoginFrontend {
 
     /// Starts adding, changing or deleting an identifier. `identifierId`
     /// names the value to change or delete; `value` is the new value (add,
-    /// change). When the change needs a code to the old value it is sent at
-    /// once. Walk `change.steps` with `submitOldCode`, `submitFactor` and
-    /// `confirmIdentifierChange`.
+    /// change). Walk `change.steps` with `submitFactor` and
+    /// `confirmIdentifierChange`: `factor` then `new_code` for an email or
+    /// phone add / change, `factor` only for a delete or a username. No code
+    /// goes to the old value.
     ///
     /// Errors: `strong_factor_required` (403, set up an authenticator app or
     /// a passkey first), `identifiers_frozen` (423), `last_identifier` /
@@ -257,7 +259,8 @@ extension FoxLoginFrontend {
         return change
     }
 
-    /// The `old_code` step: the code sent to the value being changed.
+    /// The legacy `old_code` step: the code sent to the value being changed.
+    @available(*, deprecated, message: "No code goes to the old value any more; only changes started before 2026-12-15 carry an old_code step.")
     @discardableResult
     public func submitOldCode(changeId: String, code: String) async throws -> IdentifierUpdate {
         let data = try await identifierCall("client.identifiers.changes.old_code", params: ["change_id": changeId], body: ["code": .string(code)])
@@ -270,9 +273,9 @@ extension FoxLoginFrontend {
         return try decoder.decode(IdentifierChangePasskeyOptions.self, from: data)
     }
 
-    /// The `factor` step: TOTP, a recovery code or a passkey. When the old
-    /// code and the factor are done, the server sends the code to the new
-    /// value.
+    /// The `factor` step: TOTP, a recovery code or a passkey. When the
+    /// factor is done, the server sends the code to the new value (email,
+    /// phone).
     @discardableResult
     public func submitFactor(changeId: String, factor: IdentifierFactor) async throws -> IdentifierUpdate {
         let data = try await identifierCall("client.identifiers.changes.factor", params: ["change_id": changeId], body: factor.body)

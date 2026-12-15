@@ -318,8 +318,7 @@ if case .requirements(let owed) = try await fox.signIn(identifier: typed, passwo
 let mine = try await fox.listIdentifiers() // identifiers, factors (totp, passkey, recovery codes), frozen
 let change = try await fox.startIdentifierChange(action: .change, kind: "email",
                                                  identifierId: mine.identifiers[0].id, value: "new@b.com")
-// change.steps: old_code (code to the old value), factor (TOTP / passkey / recovery code), new_code
-_ = try await fox.submitOldCode(changeId: change.id, code: oldCode)
+// change.steps: factor (TOTP / passkey / recovery code), new_code (code to the new value)
 _ = try await fox.submitFactor(changeId: change.id, factor: .totp(totpCode))
 // or: let p = try await fox.passkeyOptionsForChange(changeId: change.id)
 //     _ = try await fox.submitFactor(changeId: change.id, factor: .passkey(token: p.passkeyToken, credential: json))
@@ -330,9 +329,15 @@ let done = try await fox.confirmIdentifierChange(changeId: change.id, code: newC
 
 Adding, changing or deleting an identifier needs an authenticator app, a passkey or recovery
 codes (`403 strong_factor_required`, `error.requiredFactors`); SMS and email codes never count.
-The first channel of an account without a verified email or phone (a guest) needs only the
-code to the new value. `updateProfile` can't change `phone`, `username` or `email` any more
-(`409 identifier_change_required`).
+Email or phone add / change: `factor` then `new_code`; delete or username: `factor` only. No
+code goes to the old value. The first channel of an account without a verified email or phone
+(a guest), or a kind the app requires and the account lacks, needs only the code to the new
+value (a username: nothing). `submitOldCode` is deprecated: only changes started before
+2026-12-15 carry an `old_code` step. `updateProfile` can't change `phone`, `username` or
+`email` (`409 identifier_change_2fa_required`, `error.isIdentifierChange2faRequired`;
+`details`: `field`, `factors` — empty means set up a strong factor first — and `steps`).
+`identifier_change_required` (409) is the Management API code: an application owner changes
+identifiers directly, without codes or 2FA.
 
 ### Only some countries (IP check)
 
@@ -577,7 +582,7 @@ do {
 
 `FoxLoginErrorCode` names the codes of identifiers and requirements: `strongFactorRequired`
 (403, `details["factors"]`), `linkStale` (410), `requirementsPending` (403), `identifierTaken`,
-`identifierChangeRequired`, `lastIdentifier`, `requiredIdentifier` (409), `identifiersFrozen`
+`identifierChange2faRequired`, `identifierChangeRequired` (Management API), `lastIdentifier`, `requiredIdentifier` (409), `identifiersFrozen`
 (423), `labelsNotAllowed` (400), `guestDisabled` (403), `missingIdentifier` (400), `planLimit`
 (402), `customFieldNotDeletable` (422), `invalidPhone`, `invalidUsername`.
 

@@ -269,7 +269,7 @@ final class IdentifiersTests: XCTestCase {
     func testIdentifierChangeFlow() async throws {
         let change: [String: Any] = [
             "id": "chg_1", "action": "change", "kind": "email",
-            "steps": [["step": "old_code", "done": false], ["step": "factor", "done": false], ["step": "new_code", "done": false]],
+            "steps": [["step": "factor", "done": false], ["step": "new_code", "done": false]],
             "factors": ["totp", "passkey"], "expires_at": "2026-12-13T01:00:00Z",
         ]
         let transport = MockTransport(routes: [
@@ -281,7 +281,6 @@ final class IdentifiersTests: XCTestCase {
                 "frozen": false,
             ]),
             "/v1/client/identifiers/changes": .response(status: 201, body: ["change": change]),
-            "/v1/client/identifiers/changes/chg_1/old_code": .response(status: 200, body: ["change": change]),
             "/v1/client/identifiers/changes/chg_1/factor": .response(status: 200, body: ["change": change]),
             "/v1/client/identifiers/changes/chg_1/confirm": .response(status: 200, body: [
                 "user": idUser(email: "new@b.com"),
@@ -299,8 +298,7 @@ final class IdentifiersTests: XCTestCase {
 
         let started = try await fox.startIdentifierChange(action: .change, kind: "email", identifierId: "idn_1", value: "new@b.com")
         XCTAssertEqual(started.id, "chg_1")
-        XCTAssertEqual(started.pendingSteps, ["old_code", "factor", "new_code"])
-        _ = try await fox.submitOldCode(changeId: "chg_1", code: "111111")
+        XCTAssertEqual(started.pendingSteps, ["factor", "new_code"])
         _ = try await fox.submitFactor(changeId: "chg_1", factor: .totp("222222"))
         let applied = try await fox.confirmIdentifierChange(changeId: "chg_1", code: "333333")
         XCTAssertEqual(applied.user?.email, "new@b.com")
@@ -341,10 +339,34 @@ final class IdentifiersTests: XCTestCase {
         }
     }
 
+    func testUpdateProfileIdentifierChangeNeeds2fa() async throws {
+        let transport = MockTransport(routes: [
+            "/v1/client/sign_in": .response(status: 200, body: idSession()),
+            "/v1/client/locate": .response(status: 200, body: ["region": "EU", "host": "https://eu.auth.foxlogin.app"]),
+            "/v1/client/profile": .response(status: 409, body: ["error": [
+                "code": "identifier_change_2fa_required", "message": "Change the phone with a strong factor.",
+                "details": ["field": "phone", "factors": ["totp"], "steps": ["factor", "new_code"]],
+            ] as [String: Any]]),
+        ])
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", transport: transport)
+        _ = try await fox.signIn(email: "a@b.com", password: "secret12")
+        do {
+            _ = try await fox.updateProfile(profile: ["phone": .string("+905321234567")])
+            XCTFail("expected identifier_change_2fa_required")
+        } catch let error as FoxLoginError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertEqual(error.code, FoxLoginErrorCode.identifierChange2faRequired)
+            XCTAssertTrue(error.isIdentifierChange2faRequired)
+            XCTAssertEqual(error.details["field"]?.stringValue, "phone")
+            XCTAssertEqual(error.requiredFactors, ["totp"])
+        }
+    }
+
     func testErrorCodeConstants() {
         XCTAssertEqual(FoxLoginErrorCode.linkStale, "link_stale")
         XCTAssertEqual(FoxLoginErrorCode.identifierTaken, "identifier_taken")
         XCTAssertEqual(FoxLoginErrorCode.identifierChangeRequired, "identifier_change_required")
+        XCTAssertEqual(FoxLoginErrorCode.identifierChange2faRequired, "identifier_change_2fa_required")
         XCTAssertEqual(FoxLoginErrorCode.lastIdentifier, "last_identifier")
         XCTAssertEqual(FoxLoginErrorCode.requiredIdentifier, "required_identifier")
         XCTAssertEqual(FoxLoginErrorCode.identifiersFrozen, "identifiers_frozen")
