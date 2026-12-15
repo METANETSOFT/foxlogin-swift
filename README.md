@@ -31,6 +31,8 @@ The package has a frontend side and a server side, and the import says which one
 | `import FoxLoginFrontend` | the app (publishable key) | `FoxLoginFrontend`: configuration, sign-up (one call and in steps), password and email-code sign-in, password reset, `verifyMfa` with a code, tokens and refresh, profile, own sessions (`request`), sign-out, `locate`, availability and IP checks, discovery |
 | `import FoxLoginServer` | your server (Vapor, Hummingbird, ...) | `FoxTokenVerifier`: session-token verification (this SDK has no Management API client; use a server SDK for that) |
 | `import FoxLogin` | the app | everything of the frontend in one import, as in earlier versions (`FoxLoginClient`, `handleRedirect`) |
+| `import FoxLoginSwiftUI` | a SwiftUI app | `.foxLogin(fox)`, `FoxAuthModel`, `SignedIn` / `SignedOut` (see "SwiftUI") |
+| `import FoxLoginVapor` | a Vapor 4 server | `FoxAuthMiddleware`, `FoxRoleMiddleware`, `req.foxUser()` (see "Vapor middleware") |
 
 Each frontend feature is its own SwiftPM product with extension methods on `FoxLoginFrontend`.
 Add only the products you use to the app target: a feature you do not import is not compiled
@@ -699,6 +701,62 @@ try FoxTokenVerifier.requireFreshAuth(claims, maxAge: 300, mfa: true) // throws 
   or app) is a fallback for platforms that cannot check an algorithm themselves; this package
   checks both, so it does not wrap that call. Like local verification, it does not check session
   revocation.
+
+## SwiftUI
+
+Add the `FoxLoginSwiftUI` product (only apps that import it build it):
+
+```swift
+import FoxLoginFrontend
+import FoxLoginSwiftUI
+import SwiftUI
+
+@main struct MyApp: App {
+    let fox = try! FoxLoginFrontend(publishableKey: "pk_live_eu_...")
+    var body: some Scene { WindowGroup { ContentView().foxLogin(fox) } }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var auth: FoxAuthModel
+    var body: some View {
+        SignedIn { Text("Hello \(auth.user?.username ?? "")") }
+        SignedOut { SignInView() }
+    }
+}
+```
+
+`FoxAuthModel` has `status` (`.loading` until the stored session has been read, then
+`.signedIn` / `.signedOut`), `user`, `isLoaded`, `isSignedIn`, `getToken()` and `signOut()`,
+and follows the client's `changes()`.
+
+## Vapor middleware
+
+Add the `FoxLoginVapor` product. Vapor is a dependency of that product only: SwiftPM fetches and
+builds it only for packages that use `FoxLoginVapor`.
+
+```swift
+import FoxLoginServer
+import FoxLoginVapor
+import Vapor
+
+let auth = FoxRequestAuth(applicationId: "app_123")
+let api = app.grouped(FoxAuthMiddleware(auth))          // 401 without a valid token
+api.get("me") { req in try req.foxUser().sub }
+api.grouped(FoxRoleMiddleware("admin")).get("admin") { _ in "hi" }   // 403 without the role
+app.grouped(FoxAuthMiddleware(auth, optional: true)).get("feed") { req in
+    req.foxUserIfSignedIn?.sub ?? "guest"
+}
+```
+
+The token is read from `Authorization: Bearer …`, else from the `foxlogin_token` cookie
+(`cookieName: nil` reads the header only). Errors are answered as
+`{"error": {"code", "message"}}`: `401 signed_out`, `401 invalid_token`,
+`401 wrong_application`, `403 requirements_pending`, `403 forbidden`, `503` when the key set
+cannot be read. A role is a value of the user's `roles` (or `role`) label, set by your backend
+with the Management API (`claims.hasRole("admin")`).
+
+For another framework (Hummingbird, ...), `FoxRequestAuth` in `FoxLoginServer` does the same
+without Vapor: `try await auth.authenticate(authorization: header, cookie: cookieHeader)`.
 
 ## For AI agents
 
