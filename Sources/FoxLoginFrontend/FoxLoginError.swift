@@ -67,9 +67,17 @@ public enum FoxLoginErrorCode {
     public static let requirementsPending = "requirements_pending"
     /// 409: another account holds the value.
     public static let identifierTaken = "identifier_taken"
-    /// 409: `phone` / `username` / `email` can't be changed through the
-    /// profile; use the identifier change flow.
+    /// 409 (Management API, `PATCH /v1/applications/{app}/users/{user}`):
+    /// `phone` / `username` / `email` change through the owner identifier
+    /// endpoints. The end-user `updateProfile` answers
+    /// `identifierChange2faRequired` instead.
     public static let identifierChangeRequired = "identifier_change_required"
+    /// 409 (end-user `updateProfile`): `phone` / `username` / `email` change
+    /// through the identifier change flow with a strong second factor.
+    /// `details["field"]`, `details["factors"]` (the strong factors the
+    /// account has; empty means set one up first) and `details["steps"]`
+    /// (`factor`, `new_code`).
+    public static let identifierChange2faRequired = "identifier_change_2fa_required"
     /// 409: the account's last identifier can't be deleted.
     public static let lastIdentifier = "last_identifier"
     /// 409: the last value of a required kind can't be deleted.
@@ -112,8 +120,11 @@ extension FoxLoginError {
     public var isRequirementsPending: Bool { code == FoxLoginErrorCode.requirementsPending }
     /// Whether the error is `strong_factor_required`.
     public var isStrongFactorRequired: Bool { code == FoxLoginErrorCode.strongFactorRequired }
+    /// Whether the error is `identifier_change_2fa_required` (`updateProfile`
+    /// tried to change an email, phone or username).
+    public var isIdentifierChange2faRequired: Bool { code == FoxLoginErrorCode.identifierChange2faRequired }
     /// The strong factors the server lists (`details["factors"]`) for
-    /// `strong_factor_required`.
+    /// `strong_factor_required` and `identifier_change_2fa_required`.
     public var requiredFactors: [String] {
         guard case .array(let items)? = details["factors"] else { return [] }
         return items.compactMap { $0.stringValue }

@@ -71,6 +71,18 @@ Breaking changes:
 - `FoxSessionClaims` has a new `aud: String?` field identifying the application; `verify`
   checks `aud`, falling back to the legacy `app` claim for tokens signed before this change.
 
+Identifier changes need a strong factor, no code to the old value:
+
+- An end user's email or phone add / change now has the steps `factor` then `new_code`; a
+  delete or a username add / change has `factor` only. The server no longer sends a code to
+  the old value (`old_code` step).
+- `submitOldCode(changeId:code:)` is deprecated (`@available(*, deprecated)`); it still works,
+  but only changes started before 2026-12-15 carry an `old_code` step.
+- `updateProfile` changing `phone`, `username` or `email` now throws
+  `409 identifier_change_2fa_required` (`FoxLoginErrorCode.identifierChange2faRequired`,
+  `FoxLoginError.isIdentifierChange2faRequired`; `details`: `field`, `factors`, `steps`).
+  `identifier_change_required` stays the Management API code (owner / admin, no 2FA).
+
 Flexible sign-in identifiers (email, phone or username; email may be missing):
 
 Breaking changes:
@@ -83,7 +95,7 @@ Breaking changes:
 - `verifyMfa` / `finishPasskeyMfa` throw `requirements_pending` (403) instead of storing a
   restricted token; `enableTotp` / `enableSmsMfa` with an MFA token return `user == nil` then.
 - `updateProfile` can no longer change `phone`, `username` or `email` (server:
-  `409 identifier_change_required`); use the identifier change flow.
+  `409 identifier_change_2fa_required`); use the identifier change flow.
 - End users can't pick labels at sign-up (server: `400 labels_not_allowed`); set labels from
   your backend with the secret key. The app info no longer has `label_groups`.
 - `FoxTokenVerifier.verify` refuses a token with a non-empty `req` claim with

@@ -1041,8 +1041,9 @@ public actor FoxLoginFrontend {
     ///
     /// Errors (`FoxLoginError`, `details["field"]` names the field):
     /// `field_not_editable`, `missing_field`, `invalid_field` (400) and
-    /// `field_taken` (409); `identifier_change_required` (409) for `phone`,
-    /// `username` or `email` (use `startIdentifierChange`); `signed_out`
+    /// `field_taken` (409); `identifier_change_2fa_required` (409) for
+    /// `phone`, `username` or `email` (use `startIdentifierChange`;
+    /// `details["field"]`, `details["factors"]`, `details["steps"]`); `signed_out`
     /// (401) when nobody is signed in. Works with a requirements token too.
     @discardableResult
     public func updateProfile(name: String? = nil, profile: [String: JSONValue]? = nil) async throws -> FoxUser {
