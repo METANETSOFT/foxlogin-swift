@@ -130,7 +130,7 @@ final class TokenVerifierTests: XCTestCase {
     func testTheApplicationsAlgorithmCanBePinned() async throws {
         let e = await refused(try token("EdDSA", Self.edKid), algorithm: "ML-DSA-44")
         XCTAssertTrue(e.message.contains("signed with ML-DSA-44"))
-        _ = try await FoxTokenVerifier().verify(try token("ML-DSA-44", Self.mlKid), keys: keys, algorithm: "ML-DSA-44")
+        _ = try await FoxTokenVerifier().verify(try token("ML-DSA-44", Self.mlKid), applicationId: "app_1", keys: keys, algorithm: "ML-DSA-44")
         await expectRefused(try token("EdDSA", Self.edKid), algorithm: "RS256", code: "invalid_option")
     }
 
@@ -146,9 +146,9 @@ final class TokenVerifierTests: XCTestCase {
                 await expectRefused("\(parts[0]).\(parts[1]).\(Self.b64(Data(count: 64)))", message: "wrong length")
             }
             await expectRefused(try token(alg, kid, claims: Self.claims(["exp": Self.now - 61])), message: "expired")
-            _ = try await FoxTokenVerifier().verify(try token(alg, kid, claims: Self.claims(["exp": Self.now - 30])), keys: keys)
+            _ = try await FoxTokenVerifier().verify(try token(alg, kid, claims: Self.claims(["exp": Self.now - 30])), applicationId: "app_1", keys: keys)
             await expectRefused(try token(alg, kid, claims: Self.claims(["nbf": Self.now + 120])), message: "not valid yet")
-            _ = try await FoxTokenVerifier().verify(try token(alg, kid, claims: Self.claims(["nbf": Self.now + 30])), keys: keys)
+            _ = try await FoxTokenVerifier().verify(try token(alg, kid, claims: Self.claims(["nbf": Self.now + 30])), applicationId: "app_1", keys: keys)
             await expectRefused(try token(alg, kid, claims: Self.claims(["iss": "https://evil.example"])), message: "issuer")
             await expectRefused(try token(alg, kid, claims: Self.claims(["sub": ""])), message: "subject")
             await expectRefused(try token(alg, kid), applicationId: "app_2", code: "wrong_application")
@@ -205,22 +205,22 @@ final class TokenVerifierTests: XCTestCase {
         let transport = MockTransport(routes: ["/.well-known/jwks.json": .response(status: 200, body: jwks)])
         let clock = TestClock()
         let verifier = FoxTokenVerifier(transport: transport, clock: { clock.now })
-        _ = try await verifier.verify(try token("ML-DSA-44", Self.mlKid))
-        _ = try await verifier.verify(try token("EdDSA", Self.edKid))
+        _ = try await verifier.verify(try token("ML-DSA-44", Self.mlKid), applicationId: "app_1")
+        _ = try await verifier.verify(try token("EdDSA", Self.edKid), applicationId: "app_1")
         var fetches = await transport.recorder.count(path: "/.well-known/jwks.json")
         XCTAssertEqual(fetches, 1)
         let host = await transport.recorder.calls.first?.host
         XCTAssertEqual(host, "api.foxlogin.app")
-        do { _ = try await verifier.verify(try token("EdDSA", "new")); XCTFail() } catch {}
+        do { _ = try await verifier.verify(try token("EdDSA", "new"), applicationId: "app_1"); XCTFail() } catch {}
         fetches = await transport.recorder.count(path: "/.well-known/jwks.json")
         XCTAssertEqual(fetches, 1)
         clock.advance(31)
-        do { _ = try await verifier.verify(try token("EdDSA", "new")); XCTFail() } catch {}
+        do { _ = try await verifier.verify(try token("EdDSA", "new"), applicationId: "app_1"); XCTFail() } catch {}
         fetches = await transport.recorder.count(path: "/.well-known/jwks.json")
         XCTAssertEqual(fetches, 2)
         clock.advance(3600)
         // The verifier's clock also checks exp: this token outlives the jump.
-        _ = try await verifier.verify(try token("EdDSA", Self.edKid, claims: Self.claims(["exp": Self.now + 3 * 3600])))
+        _ = try await verifier.verify(try token("EdDSA", Self.edKid, claims: Self.claims(["exp": Self.now + 3 * 3600])), applicationId: "app_1")
         fetches = await transport.recorder.count(path: "/.well-known/jwks.json")
         XCTAssertEqual(fetches, 3)
     }
@@ -228,7 +228,7 @@ final class TokenVerifierTests: XCTestCase {
     func testAFailingJwksEndpointIsReported() async throws {
         let transport = MockTransport(routes: ["/.well-known/jwks.json": .response(status: 503, body: [:])])
         do {
-            _ = try await FoxTokenVerifier(transport: transport).verify(try token("EdDSA", Self.edKid))
+            _ = try await FoxTokenVerifier(transport: transport).verify(try token("EdDSA", Self.edKid), applicationId: "app_1")
             XCTFail("accepted")
         } catch let error as FoxLoginError {
             XCTAssertEqual(error.code, "jwks_fetch_failed")
@@ -238,7 +238,7 @@ final class TokenVerifierTests: XCTestCase {
 
     func testRequireFreshAuthChecksAuthTimeAndTheSecondFactor() async throws {
         let n = Self.now
-        let fresh = try await FoxTokenVerifier().verify(try token("EdDSA", Self.edKid, claims: Self.claims(["auth_time": n - 60])), keys: keys)
+        let fresh = try await FoxTokenVerifier().verify(try token("EdDSA", Self.edKid, claims: Self.claims(["auth_time": n - 60])), applicationId: "app_1", keys: keys)
         try FoxTokenVerifier.requireFreshAuth(fresh, maxAge: 300)
         XCTAssertThrowsError(try FoxTokenVerifier.requireFreshAuth(fresh, maxAge: 30)) { error in
             let e = error as! FoxLoginError
@@ -250,7 +250,7 @@ final class TokenVerifierTests: XCTestCase {
             XCTAssertEqual((error as! FoxLoginError).details["factor"], .string("mfa"))
         }
         let mfa = try await FoxTokenVerifier().verify(
-            try token("ML-DSA-44", Self.mlKid, claims: Self.claims(["auth_time": n, "mfa": true, "mfa_time": n - 600])), keys: keys)
+            try token("ML-DSA-44", Self.mlKid, claims: Self.claims(["auth_time": n, "mfa": true, "mfa_time": n - 600])), applicationId: "app_1", keys: keys)
         try FoxTokenVerifier.requireFreshAuth(mfa, mfa: true)
         XCTAssertThrowsError(try FoxTokenVerifier.requireFreshAuth(mfa, mfaMaxAge: 300))
     }
@@ -258,7 +258,7 @@ final class TokenVerifierTests: XCTestCase {
     // Flexible identifiers: a restricted (requirements) token is never a signed-in user.
     func testARequirementsTokenIsRefusedWithRequirementsPending() async throws {
         let restricted = try token("EdDSA", Self.edKid, claims: Self.claims(["req": ["data_required", "verification_required"]]))
-        let e = await refused(restricted)
+        let e = await refused(restricted, applicationId: "app_1")
         XCTAssertEqual(e.status, 403)
         XCTAssertEqual(e.code, FoxLoginErrorCode.requirementsPending)
         XCTAssertTrue(e.isRequirementsPending)
@@ -266,25 +266,50 @@ final class TokenVerifierTests: XCTestCase {
 
         // An empty list is a full session.
         let full = try await FoxTokenVerifier().verify(
-            try token("EdDSA", Self.edKid, claims: Self.claims(["req": [String]()])), keys: keys)
+            try token("EdDSA", Self.edKid, claims: Self.claims(["req": [String]()])), applicationId: "app_1", keys: keys)
         XCTAssertEqual(full.requirements, [])
     }
 
     func testIdentifierClaimsAreOptional() async throws {
         let verifier = FoxTokenVerifier()
-        let noEmail = try await verifier.verify(try token("EdDSA", Self.edKid), keys: keys)
+        let noEmail = try await verifier.verify(try token("EdDSA", Self.edKid), applicationId: "app_1", keys: keys)
         XCTAssertNil(noEmail.email)
         XCTAssertNil(noEmail.emailVerified)
         XCTAssertNil(noEmail.phoneNumber)
         XCTAssertNil(noEmail.preferredUsername)
 
         let all = try await verifier.verify(try token("EdDSA", Self.edKid, claims: Self.claims([
-            "phone_number": "+905321234567", "phone_number_verified": true, "preferred_username": "ece",
-        ])), keys: keys)
-        XCTAssertEqual(all.phoneNumber, "+905321234567")
+            "phone_number": "+905****4567", "phone_number_verified": true, "preferred_username": "ece",
+        ])), applicationId: "app_1", keys: keys)
+        XCTAssertEqual(all.phoneNumber, "+905****4567")
         XCTAssertEqual(all.phoneNumberVerified, true)
         XCTAssertEqual(all.preferredUsername, "ece")
         XCTAssertNil(all.email)
+    }
+
+    // fox-operations#3960: every application in a region signs with the same region key, so a
+    // valid signature alone never says which application issued the token. By default `verify`
+    // must refuse to say "yes" without being told which application it is checking for, and
+    // must refuse a token signed for a different application even though the signature is valid.
+    func testVerifyRejectsByDefaultWithoutApplicationIdAndRejectsACrossTenantToken() async throws {
+        let e = await refused(try token("EdDSA", Self.edKid))
+        XCTAssertEqual(e.status, 401)
+        XCTAssertEqual(e.code, FoxLoginErrorCode.missingApplicationId)
+
+        // Same region key, different application: the attack in the issue.
+        let otherTenant = try token("EdDSA", Self.edKid, claims: Self.claims(["app": "app_evil", "aud": "app_evil"]))
+        await expectRefused(otherTenant, applicationId: "app_1", code: "wrong_application")
+
+        // A legacy token with no `aud` still falls back to `app` for the comparison.
+        let legacy = try token("EdDSA", Self.edKid, claims: {
+            var c = Self.claims(); c.removeValue(forKey: "aud"); return c
+        }())
+        _ = try await FoxTokenVerifier().verify(legacy, applicationId: "app_1", keys: keys)
+        await expectRefused(legacy, applicationId: "app_2", code: "wrong_application")
+
+        // multiApp opts a backend in explicitly instead of defaulting to accept-any-application.
+        let claims = try await FoxTokenVerifier().verify(try token("EdDSA", Self.edKid), multiApp: true, keys: keys)
+        XCTAssertEqual(claims.aud ?? claims.app, "app_1")
     }
 }
 

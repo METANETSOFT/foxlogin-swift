@@ -101,6 +101,10 @@ public enum FoxLoginErrorCode {
     /// The provider did not verify the email: a code must confirm it
     /// (`fox_status=email_code_required`, `NativeSignInResult.emailCodeRequired`).
     public static let emailCodeRequired = "email_code_required"
+    /// 401: `applicationId` (or `multiApp`) was not given to `FoxTokenVerifier.verify`. Every
+    /// application in a region signs with the same region key, so a valid signature alone
+    /// never says which application issued a token (fox-operations#3960).
+    public static let missingApplicationId = "missing_application_id"
 }
 
 extension FoxLoginError {

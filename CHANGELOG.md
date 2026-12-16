@@ -50,6 +50,27 @@ Native sign-in (Sign in with Apple, Google account tokens):
   `ASAuthorizationAppleIDRequest.nonce`) and `NativeNonce.sha256Hex(_:)`.
   `FoxLoginSocial` now depends on swift-crypto (SHA-256), like `FoxLoginHosted`.
 
+### Security fix (fox-operations#3960): `applicationId` is required by default
+
+Every application in a region signs session tokens with the same region key, so a valid
+signature alone never proved which application issued a token. Before this change,
+`FoxTokenVerifier.verify` only compared the token's application when a caller explicitly
+passed `applicationId`; the default accepted *any* application's token. A free account
+could mint a token on its own application, set labels like `{"role": "admin"}` or a spoofed
+`email`/`emailVerified`, and a victim backend that forgot to pass `applicationId` would
+accept it: privilege escalation / account takeover across tenants. Fox Login's own servers
+were not affected.
+
+Breaking changes:
+
+- `FoxTokenVerifier.verify` now throws `FoxLoginError` with code
+  `FoxLoginErrorCode.missingApplicationId` (401) by default unless the caller passes
+  `applicationId:` (recommended) or explicitly opts out with `multiApp: true` for a backend
+  that deliberately serves more than one of its own applications and checks the token's
+  `app`/`aud` claim itself.
+- `FoxSessionClaims` has a new `aud: String?` field identifying the application; `verify`
+  checks `aud`, falling back to the legacy `app` claim for tokens signed before this change.
+
 Flexible sign-in identifiers (email, phone or username; email may be missing):
 
 Breaking changes:
