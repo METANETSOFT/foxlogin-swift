@@ -38,7 +38,7 @@ into the app (nor is swift-crypto, which only `FoxLoginHosted` needs on the fron
 
 | Product / import | Methods |
 | --- | --- |
-| `FoxLoginSocial` | `googleSignInURL`, `oauthSignInURL` (Google, Microsoft, GitHub, Apple), `exchangeGoogleCode`, `completeGoogleSignUp`, `handleSocialRedirect`, `parseGoogleRedirect` |
+| `FoxLoginSocial` | `googleSignInURL`, `oauthSignInURL` (Google, Microsoft, GitHub, Apple), `exchangeGoogleCode`, `completeGoogleSignUp`, `handleSocialRedirect`, `parseGoogleRedirect`, `signInWithIdToken`, `startSocialEmailCode`, `finishSocialEmailCode`, `listSocialAccounts`, `startSocialLink`, `finishSocialLink`, `linkSocialNative`, `unlinkSocialAccount` |
 | `FoxLoginMagicLink` | `sendMagicLink`, `signInWithMagicLink`, `handleMagicLinkRedirect` |
 | `FoxLoginPasskeys` | `startPasskeyRegistration`, `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa` |
 | `FoxLoginMfa` | `setupTotp`, `enableTotp`, `disableTotp`, `sendMfaSmsCode`, `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`, `stepUp` |
@@ -210,6 +210,10 @@ let session = ASWebAuthenticationSession(url: startURL, callbackURLScheme: "myap
             print("Google sign-in did not finish: \(error)")     // e.g. "access_denied"
         case .magicLink(let token, let region)?:
             try await fox.signInWithMagicLink(token: token, region: region) // see "Sign-in links"
+        case .emailCodeRequired(let ticket, let region, _)?:
+            try await fox.startSocialEmailCode(ticket: ticket, region: region) // see below
+        case .socialLinkReady(let ticket, let region, _)?:
+            try await fox.finishSocialLink(ticket: ticket, region: region)     // linking while signed in
         case nil:
             break                                                 // not a Fox Login return
         }
@@ -252,7 +256,7 @@ wrong or unknown username answers like a wrong password (`invalid_credentials`, 
 
 A user signs in with an email address, a phone number (E.164) or a username; the email may be
 missing. `AppConfig.identifiers` says which kinds sign-up takes (`off`, `optional`,
-`required`), whether guest accounts are on and the default calling code. `FoxUser.email`,
+`required`) and the default calling code. `FoxUser.email`,
 `phone` and `username` are optional (the primary value of each kind); `emailVerified` and
 `phoneVerified` tell whether they are verified; `identifiers` (when sent) lists every value.
 
@@ -271,7 +275,6 @@ case .completed(let result):
 // Sign-up in steps by phone: startSignUp(.phone(…), country:), checkSignUpCode(.phone(…), code:),
 // completeSignUp(.phone(…), code:, password:); username only: completeSignUp(.username("ece"), password:, country: "TR").
 
-_ = try await fox.signUpAsGuest(country: "DE")                 // guest-… username; 403 guest_disabled when off
 try await fox.sendSignInCode(identifier: typed)                 // email code or SMS, by kind
 _ = try await fox.verifySignInCode(identifier: typed, code: code)
 try await fox.startPasswordReset(.identifier(typed))            // phone → SMS code
@@ -330,7 +333,7 @@ let done = try await fox.confirmIdentifierChange(changeId: change.id, code: newC
 
 Adding, changing or deleting an identifier needs an authenticator app, a passkey or recovery
 codes (`403 strong_factor_required`, `error.requiredFactors`); SMS and email codes never count.
-The first channel of an account without a verified email or phone (a guest) needs only the
+The first channel of an account without a verified email or phone (a username-only account) needs only the
 code to the new value. `updateProfile` can't change `phone`, `username` or `email` any more
 (`409 identifier_change_required`).
 
@@ -420,6 +423,17 @@ case .countryRequired(let ticket)?:
 case .profileRequired(let ticket, let fields, let country)?:
     try await fox.completeGoogleSignUp(ticket: ticket, country: country ?? "TR",
                                        profile: ["username": "ada"]) // ask for `fields`
+case .emailCodeRequired(let ticket, let region)?:  // the provider did not verify the email
+    try await fox.startSocialEmailCode(ticket: ticket, region: region)  // emails a 6-digit code
+    switch try await fox.finishSocialEmailCode(ticket: ticket, code: typedCode, region: region) {
+    case .completed(let result): print(result)     // signed in (or .mfaRequired)
+    case .countryRequired(let next):
+        try await fox.completeGoogleSignUp(ticket: next, country: "TR", region: region)
+    case .linkRequired(let next, let otherRegion): print(next, otherRegion as Any) // account elsewhere
+    case .emailCodeRequired: break                 // not answered here
+    }
+case .socialLinkReady(let ticket, let region)?:    // see "Linked social accounts"
+    _ = try await fox.finishSocialLink(ticket: ticket, region: region)
 case nil:
     break                                          // not a Fox Login return
 }
@@ -429,6 +443,33 @@ case nil:
 link, and throws `FoxLoginError` for `fox_error` (message "The sign-in did not finish (…).",
 `retryable` false for `access_denied` and `email_not_verified`). An unknown provider throws
 `invalid_provider` (status 0) before anything is sent.
+
+When the provider gave an email it has not verified, the return is `fox_status=email_code_required`
+(`.emailCodeRequired`; native sign-in answers `NativeSignInResult.emailCodeRequired`). The
+ticket lives 15 minutes; `startSocialEmailCode(ticket:region:)` emails a six-digit code to that
+address (`SocialEmailCodeSent.email` is masked) and `finishSocialEmailCode(ticket:code:country:region:)`
+signs in, linking an existing account with that email. Both go to the ticket's region
+(`fox_region`). A wrong code throws `invalid_code`.
+
+An Apple provider set up for the iOS app only has `AppConfig.ProviderState.nativeOnly` true:
+use `signInWithIdToken(provider: "apple", …)`; the browser flow answers `apple_native_only`.
+
+### Linked social accounts
+
+```swift
+let accounts = try await fox.listSocialAccounts()          // [SocialAccount]: provider, email, linkedAt, lastUsedAt
+let start = try await fox.startSocialLink(provider: "github", redirectURI: "myapp://settings", state: state)
+// open start.url (valid start.expiresIn seconds); the return URL carries fox_status=social_link_ready:
+if case .socialLinkReady(let ticket, let region)? = try await fox.handleRedirect(url, expectedState: state) {
+    _ = try await fox.finishSocialLink(ticket: ticket, region: region)
+}
+_ = try await fox.linkSocialNative(provider: "apple", idToken: idToken, nonce: nonce.raw) // no browser
+try await fox.unlinkSocialAccount(provider: "github")
+```
+
+These need a recent sign-in: `403 reauthentication_required` (`details["factors"]`) means step
+up and call again. `social_account_in_use` (409): that provider account belongs to another user;
+`last_sign_in_method` (409): it is the account's only way to sign in.
 
 ### Hosted pages
 
@@ -499,17 +540,29 @@ let user = try await fox.verifyMfa(mfaToken: mfaToken, code: "123456", factor: "
 
 ### Passkeys
 
-The SDK talks to Fox Login; the passkey prompt itself is Apple's `AuthenticationServices`
-(`ASAuthorizationPlatformPublicKeyCredentialProvider`). `options` is the WebAuthn options
-object from the server (challenge, relying party, user); `credential` is the WebAuthn answer as
-JSON (base64url fields, as a browser's `PublicKeyCredential.toJSON()` gives it). The relying
+The SDK talks to Fox Login; the passkey prompt itself is Apple's `AuthenticationServices`.
+`PasskeyChallenge` builds the `ASAuthorizationController` requests from the server's options
+(`registrationRequest()`, `assertionRequest()`), and `PasskeyCredential.from(_:)` turns the
+answer into the credential JSON the `finish…` calls take. `options` is the whole
+`{"publicKey": …}`; `publicKey` and `requestJson` are the inner options, for other passkey APIs.
+
+Allow the app first: in the dashboard (Login settings › Passkeys) choose Apple and add the app's
+Team ID and bundle ID (`passkeys.apple_apps`), publish the
+`https://<rp_id>/.well-known/apple-app-site-association` that
+`GET /v1/applications/{app_id}/passkeys/app-links` gives, and add the associated domain
+`webcredentials:<rp_id>` to the app (Signing & Capabilities › Associated Domains). The relying
 party id is `app.passkeys?.rpId`.
 
 ```swift
+import AuthenticationServices
+
 // Add a passkey (signed in):
-let challenge = try await fox.startPasskeyRegistration()   // challenge.options
+let challenge = try await fox.startPasskeyRegistration()
+let request = challenge.registrationRequest()!          // ASAuthorizationController(authorizationRequests: [request])
+// In ASAuthorizationControllerDelegate.authorizationController(controller:didCompleteWithAuthorization:):
+//   let created = authorization.credential as! ASAuthorizationPlatformPublicKeyCredentialRegistration
 let passkey = try await fox.finishPasskeyRegistration(passkeyToken: challenge.passkeyToken,
-                                                      credential: credentialJSON,
+                                                      credential: PasskeyCredential.from(created)!,
                                                       name: "iPhone")
 let all = try await fox.listPasskeys()
 _ = try await fox.renamePasskey(id: passkey.id, name: "Work phone")
@@ -517,13 +570,15 @@ try await fox.deletePasskey(id: passkey.id)
 
 // Sign in with a passkey (no email needed):
 let login = try await fox.startPasskeySignIn()
+let get = login.assertionRequest()!
+//   let got = authorization.credential as! ASAuthorizationPlatformPublicKeyCredentialAssertion
 let result = try await fox.finishPasskeySignIn(passkeyToken: login.passkeyToken,
-                                               credential: assertionJSON)
+                                               credential: PasskeyCredential.from(got)!)
 
 // As the second factor, when .mfaRequired lists "passkey":
-let step = try await fox.startPasskeyMfa(mfaToken: mfaToken)
+let step = try await fox.startPasskeyMfa(mfaToken: mfaToken)   // step.assertionRequest()
 let user = try await fox.finishPasskeyMfa(mfaToken: mfaToken, passkeyToken: step.passkeyToken,
-                                          credential: assertionJSON)
+                                          credential: PasskeyCredential.from(got)!)
 ```
 
 ### Application settings
@@ -578,7 +633,7 @@ do {
 `FoxLoginErrorCode` names the codes of identifiers and requirements: `strongFactorRequired`
 (403, `details["factors"]`), `linkStale` (410), `requirementsPending` (403), `identifierTaken`,
 `identifierChangeRequired`, `lastIdentifier`, `requiredIdentifier` (409), `identifiersFrozen`
-(423), `labelsNotAllowed` (400), `guestDisabled` (403), `missingIdentifier` (400), `planLimit`
+(423), `labelsNotAllowed` (400), `missingIdentifier` (400), `planLimit`
 (402), `customFieldNotDeletable` (422), `invalidPhone`, `invalidUsername`.
 
 ### Hosts and paths (discovery)

@@ -78,11 +78,9 @@ public enum FoxLoginErrorCode {
     public static let identifiersFrozen = "identifiers_frozen"
     /// 400: end users can't pick labels at sign-up.
     public static let labelsNotAllowed = "labels_not_allowed"
-    /// 403: the application does not allow guest accounts.
-    public static let guestDisabled = "guest_disabled"
     /// 400: no email, phone or username was given.
     public static let missingIdentifier = "missing_identifier"
-    /// 402: the plan does not include this (several values of a kind, guests).
+    /// 402: the plan does not include this (several values of a kind).
     public static let planLimit = "plan_limit"
     /// 422: a custom field can be deleted only after 30 days off.
     public static let customFieldNotDeletable = "custom_field_not_deletable"
@@ -90,6 +88,19 @@ public enum FoxLoginErrorCode {
     public static let invalidPhone = "invalid_phone"
     /// 400: not a valid username.
     public static let invalidUsername = "invalid_username"
+    /// 422: the username is reserved (`admin`, `support`, digits only, …);
+    /// `details["field"]` is `"username"`.
+    public static let usernameReserved = "username_reserved"
+    /// 409: that social account is linked to another user of the application.
+    public static let socialAccountInUse = "social_account_in_use"
+    /// 409: the social account is the account's only way to sign in.
+    public static let lastSignInMethod = "last_sign_in_method"
+    /// 422: Apple sign-in of this application works only in its iOS app
+    /// (`AppConfig.ProviderState.nativeOnly`).
+    public static let appleNativeOnly = "apple_native_only"
+    /// The provider did not verify the email: a code must confirm it
+    /// (`fox_status=email_code_required`, `NativeSignInResult.emailCodeRequired`).
+    public static let emailCodeRequired = "email_code_required"
 }
 
 extension FoxLoginError {

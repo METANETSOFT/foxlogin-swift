@@ -31,9 +31,9 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", "1.0.0" ..< "6.0.0"),
     ],
     targets: [
-        // The frontend core: no swift-crypto (only FoxLoginHosted needs SHA-256).
+        // The frontend core: no swift-crypto (FoxLoginHosted and FoxLoginSocial need SHA-256).
         .target(name: "FoxLoginFrontend"),
-        .target(name: "FoxLoginSocial", dependencies: ["FoxLoginFrontend"]),
+        .target(name: "FoxLoginSocial", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
         .target(name: "FoxLoginMagicLink", dependencies: ["FoxLoginFrontend"]),
         .target(name: "FoxLoginPasskeys", dependencies: ["FoxLoginFrontend"]),
         .target(name: "FoxLoginMfa", dependencies: ["FoxLoginFrontend"]),

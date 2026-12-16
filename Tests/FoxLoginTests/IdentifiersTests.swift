@@ -3,7 +3,7 @@ import XCTest
 @testable import FoxLogin
 
 // Flexible sign-in identifiers, offline: nullable email, phone/username on the user, the
-// requirements outcome, sign-up with any identifier, guest sign-up, sign-in codes, the
+// requirements outcome, sign-up with any identifier, sign-in codes, the
 // identifier change flow and the error codes.
 
 private func idUser(email: Any = NSNull(), phone: Any = NSNull(), username: Any = NSNull()) -> [String: Any] {
@@ -89,7 +89,7 @@ final class IdentifiersTests: XCTestCase {
         let transport = MockTransport(routes: ["/v1/client/app": .response(status: 200, body: idConfig())])
         let config = try await FoxLoginClient(publishableKey: "pk_live_eu_x", transport: transport).getAppConfig()
         XCTAssertEqual(config.identifiers?.username, "required")
-        XCTAssertEqual(config.identifiers?.guest, true)
+        // An older server's `guest` key (idConfig sends one) is ignored.
         XCTAssertEqual(config.identifiers?.defaultCallingCode, "90")
         XCTAssertEqual(config.identifierMode("phone"), "off")
         XCTAssertEqual(config.fieldMode("email"), "optional", "`on` is read as optional")
@@ -206,25 +206,6 @@ final class IdentifiersTests: XCTestCase {
         }
         let calls = await transport.recorder.calls
         XCTAssertTrue(calls.isEmpty)
-    }
-
-    func testGuestSignUpAndGuestDisabled() async throws {
-        let on = MockTransport(routes: ["/v1/client/sign_up/guest": .response(status: 200, body: idSession(idUser(username: "guest-ab12c")))])
-        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", transport: on)
-        let result = try await fox.signUpAsGuest(country: "DE")
-        guard case .signedIn(let user) = result else { return XCTFail("expected signedIn") }
-        XCTAssertEqual(user.username, "guest-ab12c")
-        let guestCalls = await on.recorder.calls
-        let call = try XCTUnwrap(guestCalls.first { $0.path == "/v1/client/sign_up/guest" })
-        XCTAssertEqual(call.bodyJSON["country"] as? String, "DE")
-
-        let off = MockTransport(routes: ["/v1/client/sign_up/guest": .response(status: 403, body: ["error": ["code": "guest_disabled", "message": "no"]])])
-        do {
-            _ = try await FoxLoginClient(publishableKey: "pk_live_eu_x", transport: off).signUpAsGuest(country: "DE")
-            XCTFail("expected guest_disabled")
-        } catch let error as FoxLoginError {
-            XCTAssertEqual(error.code, FoxLoginErrorCode.guestDisabled)
-        }
     }
 
     func testSignInCodeSendsTheIdentifier() async throws {

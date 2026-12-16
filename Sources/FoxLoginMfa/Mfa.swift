@@ -73,23 +73,6 @@ struct MfaCallRequest: Encodable {
     }
 }
 
-/// The answer of `stepUp(password:code:)`: when the user last proved who
-/// they are and how. The stored access token now carries these claims.
-public struct StepUpResult: Sendable, Equatable {
-    /// Seconds since the epoch.
-    public let authTime: Int64
-    /// How the user signed in, e.g. `["pwd"]` or `["pwd", "otp"]`.
-    public let amr: [String]
-    /// Whether a second factor was used.
-    public let mfa: Bool
-
-    public init(authTime: Int64, amr: [String], mfa: Bool) {
-        self.authTime = authTime
-        self.amr = amr
-        self.mfa = mfa
-    }
-}
-
 /// The answer of `enableSmsMfa(code:mfaToken:)`: the number codes go to
 /// and, when a waiting sign-in finished (`mfaToken`), the signed-in user.
 public struct SmsMfaEnabled: Sendable, Equatable {
@@ -99,24 +82,6 @@ public struct SmsMfaEnabled: Sendable, Equatable {
     public init(phone: String, user: FoxUser?) {
         self.phone = phone
         self.user = user
-    }
-}
-
-struct StepUpResponse: Decodable {
-    let sessionId: String?
-    let accessToken: String?
-    let expiresIn: Int?
-    let authTime: Int64?
-    let amr: [String]?
-    let mfa: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case sessionId = "session_id"
-        case accessToken = "access_token"
-        case expiresIn = "expires_in"
-        case authTime = "auth_time"
-        case amr
-        case mfa
     }
 }
 
@@ -144,6 +109,7 @@ struct SmsEnableResponse: Decodable {
 struct StepUpRequest: Encodable {
     let password: String?
     let code: String?
+    let factor: String?
 }
 
 /// A 2FA call body with a `phone` (SMS setup) and, during a sign-in, `mfa_token`.
@@ -222,11 +188,19 @@ extension FoxLoginFrontend {
 
     /// The signed-in user proves who they are again, with their `password`
     /// or a two-factor `code` (give exactly one, otherwise `invalid_field`,
-    /// status 0). Your backend asks for this with `403 step_up_required`
-    /// before a sensitive action. The stored access token is replaced by a
-    /// fresh one; the refresh token stays.
+    /// status 0). `code` is a code from the authenticator app or a recovery
+    /// code; with `factor: "sms"` the code `sendSmsMfaCode()` texted, with
+    /// `factor: "email"` the code `POST /v1/client/mfa/email/send` sent, with
+    /// `factor: "recovery_code"` a recovery code (used up). `factor` is sent
+    /// only when given. A passkey: `stepUpWithPasskey(credential:)` from
+    /// `FoxLoginPasskeys`. Your backend asks for this with
+    /// `403 step_up_required` before a sensitive action, and Fox Login with
+    /// `403 reauthentication_required` (for example before
+    /// `changePassword`; `details["factors"]` lists what the user can use).
+    /// The stored access token is replaced by a fresh one; the refresh token
+    /// stays.
     @discardableResult
-    public func stepUp(password: String? = nil, code: String? = nil) async throws -> StepUpResult {
+    public func stepUp(password: String? = nil, code: String? = nil, factor: String? = nil) async throws -> StepUpResult {
         let hasPassword = !(password ?? "").isEmpty
         let hasCode = !(code ?? "").isEmpty
         guard hasPassword != hasCode else {
@@ -237,13 +211,8 @@ extension FoxLoginFrontend {
                 details: ["field": .string(hasPassword ? "code" : "password")]
             )
         }
-        let body = try encode(StepUpRequest(password: hasPassword ? password : nil, code: hasCode ? code : nil))
-        let data = try await authed("client.step_up", body: body)
-        let r = try decoder.decode(StepUpResponse.self, from: data)
-        if let accessToken = r.accessToken, !accessToken.isEmpty {
-            try await replaceAccessToken(accessToken, expiresIn: Int(r.expiresIn ?? 0), sessionId: r.sessionId)
-        }
-        return StepUpResult(authTime: r.authTime ?? 0, amr: r.amr ?? [], mfa: r.mfa ?? false)
+        let body = try encode(StepUpRequest(password: hasPassword ? password : nil, code: hasCode ? code : nil, factor: hasCode ? factor : nil))
+        return try await applyStepUp(try await authed("client.step_up", body: body))
     }
 
     /// During a sign-in that returned `.mfaRequired` with `sms` in its

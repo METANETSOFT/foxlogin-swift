@@ -175,4 +175,22 @@ extension FoxLoginFrontend {
         try await save(user: payload.user, tokens: payload.tokenPair, host: host)
         return payload.user
     }
+
+    /// Step-up with a passkey, step 1: the challenge for the passkey prompt,
+    /// with the signed-in user's passkeys (`POST /v1/client/step_up/passkey`).
+    /// Throws `no_passkey` (400) when the user has none.
+    public func startPasskeyStepUp() async throws -> PasskeyChallenge {
+        let data = try await authed("client.step_up.passkey")
+        return try decoder.decode(PasskeyChallenge.self, from: data)
+    }
+
+    /// Step 2: the authenticator's answer proves the user again, like
+    /// `stepUp(code:)`: the stored access token is replaced by a fresh one
+    /// with `mfa` set. A passkey that does not verify throws
+    /// `invalid_passkey` (401); an expired challenge `invalid_passkey_token`.
+    @discardableResult
+    public func stepUpWithPasskey(passkeyToken: String, credential: [String: JSONValue]) async throws -> StepUpResult {
+        let body = try encode(FinishPasskeyRequest(mfaToken: nil, passkeyToken: passkeyToken, credential: credential))
+        return try await applyStepUp(try await authed("client.step_up.passkey.verify", body: body))
+    }
 }

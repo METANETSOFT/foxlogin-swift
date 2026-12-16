@@ -12,7 +12,7 @@ public struct FoxIdentifier: Codable, Sendable, Equatable {
     public let verifiedAt: String?
     /// Whether this is the primary value of its kind.
     public let primary: Bool
-    /// `user`, `owner`, `social`, `import` or `guest`.
+    /// `user`, `owner`, `social`, `import` or `guest` (older guest sign-ups).
     public let source: String?
     /// `active`, `pending` or `quarantined`.
     public let state: String?
@@ -469,29 +469,26 @@ public struct AppConfig: Codable, Sendable, Equatable {
 
     /// Which identifiers sign-up takes and how (`GET /v1/client/app`
     /// `identifiers`): `email`, `phone` and `username` are `off`, `optional`
-    /// or `required`; `guest` is whether `signUpAsGuest` works;
-    /// `defaultCallingCode` (digits, e.g. `"90"`) turns a national number
-    /// typed in the sign-in box into `+<code>…`.
+    /// or `required`; `defaultCallingCode` (digits, e.g. `"90"`) turns a
+    /// national number typed in the sign-in box into `+<code>…`. A `guest`
+    /// key from older servers is ignored.
     public struct IdentifierSettings: Codable, Sendable, Equatable {
         public let email: String
         public let phone: String
         public let username: String
-        public let guest: Bool
         public let defaultCallingCode: String?
 
         enum CodingKeys: String, CodingKey {
             case email
             case phone
             case username
-            case guest
             case defaultCallingCode = "default_calling_code"
         }
 
-        public init(email: String, phone: String, username: String, guest: Bool, defaultCallingCode: String? = nil) {
+        public init(email: String, phone: String, username: String, defaultCallingCode: String? = nil) {
             self.email = email
             self.phone = phone
             self.username = username
-            self.guest = guest
             self.defaultCallingCode = defaultCallingCode
         }
 
@@ -500,7 +497,6 @@ public struct AppConfig: Codable, Sendable, Equatable {
             email = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .email))
             phone = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .phone))
             username = normalizeFieldMode(try c.decodeIfPresent(String.self, forKey: .username))
-            guest = try c.decodeIfPresent(Bool.self, forKey: .guest) ?? false
             let code = try c.decodeIfPresent(String.self, forKey: .defaultCallingCode)
             defaultCallingCode = (code?.isEmpty ?? true) ? nil : code
         }
@@ -508,6 +504,25 @@ public struct AppConfig: Codable, Sendable, Equatable {
 
     public struct ProviderState: Codable, Sendable, Equatable {
         public let enabled: Bool
+        /// Apple only: sign-in works only in the iOS app (native sign-in);
+        /// web pages hide the button. `false` when not sent.
+        public let nativeOnly: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case enabled
+            case nativeOnly = "native_only"
+        }
+
+        public init(enabled: Bool, nativeOnly: Bool = false) {
+            self.enabled = enabled
+            self.nativeOnly = nativeOnly
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = try c.decode(Bool.self, forKey: .enabled)
+            nativeOnly = try c.decodeIfPresent(Bool.self, forKey: .nativeOnly) ?? false
+        }
     }
 
     public struct Providers: Codable, Sendable, Equatable {
@@ -567,8 +582,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public let passwordReset: PasswordResetSettings?
     /// Whether passkeys are on; `nil` on servers before contract 0.10.
     public let passkeys: PasskeySettings?
-    /// Which identifiers sign-up takes, guests and the default calling
-    /// code; `nil` on servers before flexible identifiers (email only).
+    /// Which identifiers sign-up takes and the default calling code; `nil` on servers before flexible identifiers (email only).
     public let identifiers: IdentifierSettings?
 
     /// `public` or `invitation_only`.

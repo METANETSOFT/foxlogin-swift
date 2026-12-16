@@ -873,15 +873,6 @@ public actor FoxLoginFrontend {
         return try await completeSignIn("client.sign_up.verify", body: Self.identifierBody(input, ["code": .string(code)]), host: host)
     }
 
-    /// A guest account: no email, phone or username needed; the user gets a
-    /// `guest-…` username and is signed in. Needs `AppConfig.identifiers.guest`
-    /// (else `403 guest_disabled`).
-    @discardableResult
-    public func signUpAsGuest(country: String) async throws -> SignInResult {
-        let (data, host) = try await sendToCountry("client.sign_up.guest", body: ["country": .string(country)], country: country)
-        return try await handleSignIn(data, host: host)
-    }
-
     /// Passwordless sign-in, step 1: sends a code to what the user typed (an
     /// email gets an email, a phone number an SMS). Returns `code_sent`, also
     /// when no account has the value.

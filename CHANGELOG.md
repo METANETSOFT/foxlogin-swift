@@ -1,5 +1,55 @@
 ## Unreleased
 
+Social accounts and unverified social emails (`FoxLoginSocial`):
+
+- An email the provider did not verify now asks for a code instead of failing: the return
+  carries `fox_status=email_code_required` with `fox_ticket` and `fox_region`
+  (`GoogleRedirect.emailCodeRequired(ticket:region:state:)`,
+  `RedirectResult.emailCodeRequired(ticket:region:)`), and native sign-in answers
+  `NativeSignInResult.emailCodeRequired(ticket:region:)`. New
+  `startSocialEmailCode(ticket:region:)` (`POST /v1/client/oauth/email_code/start`, operation
+  `client.oauth.email_code.start`, returns `SocialEmailCodeSent`) and
+  `finishSocialEmailCode(ticket:code:country:region:)` (`POST /v1/client/oauth/email_code`,
+  operation `client.oauth.email_code`, returns `NativeSignInResult`), both at the ticket's region.
+- `completeGoogleSignUp` takes an optional `region:` (the ticket's region).
+- Linking while signed in (Bearer; `403 reauthentication_required` means step up and retry):
+  `listSocialAccounts()` (`GET /v1/client/social_accounts`) → `[SocialAccount]`,
+  `startSocialLink(provider:redirectURI:state:)` → `SocialLinkStart` (`url`, `expiresIn`),
+  `finishSocialLink(ticket:region:)` for the new return `fox_status=social_link_ready`
+  (`GoogleRedirect.socialLinkReady`, `RedirectResult.socialLinkReady`),
+  `linkSocialNative(provider:idToken:nonce:)` and `unlinkSocialAccount(provider:)`
+  (operations `client.social_accounts.list|start|finish|native|delete`).
+- `AppConfig.ProviderState.nativeOnly` (`native_only`, `false` when not sent): Apple works only
+  through native sign-in. `ProviderState` gets a public `init(enabled:nativeOnly:)`.
+- `FoxLoginErrorCode.usernameReserved`, `.socialAccountInUse`, `.lastSignInMethod`,
+  `.appleNativeOnly`, `.emailCodeRequired`.
+- **Breaking** for exhaustive `switch`es: the new cases of `GoogleRedirect`, `RedirectResult`
+  and `NativeSignInResult`.
+
+Removed: guest sign-up.
+
+- **Breaking**: `signUpAsGuest(country:)` is gone (the server no longer has
+  `POST /v1/client/sign_up/guest`, operation `client.sign_up.guest`), and so are
+  `AppConfig.IdentifierSettings.guest` (and the `guest:` argument of its initializer) and
+  `FoxLoginErrorCode.guestDisabled` (`guest_disabled`). A guest is now an ordinary username
+  account your server creates with the secret key through the Management API `users.create`
+  (`POST /v1/applications/{app_id}/users`, body `{username, password, country}`, no email or
+  phone); the app then signs in with the username and password. An `identifiers.guest` key
+  from older servers is ignored, and `"guest"` stays a readable `Identifier.source` of older
+  accounts.
+
+Native sign-in (Sign in with Apple, Google account tokens):
+
+- `signInWithIdToken(provider:idToken:nonce:country:profile:name:)` in `FoxLoginSocial`
+  (`POST /v1/client/oauth/native`, operation `client.oauth.native`): signs in with the
+  identity token of Sign in with Apple (`ASAuthorizationAppleIDProvider`) or a Google ID
+  token, without a browser. Returns `NativeSignInResult.completed` (the usual
+  `SignInResult`), `.countryRequired` (finish with `completeGoogleSignUp`) or
+  `.linkRequired` (ticket, region).
+- `NativeNonce.create()` (`raw` for Fox Login, `hashed` = SHA-256 hex for
+  `ASAuthorizationAppleIDRequest.nonce`) and `NativeNonce.sha256Hex(_:)`.
+  `FoxLoginSocial` now depends on swift-crypto (SHA-256), like `FoxLoginHosted`.
+
 Flexible sign-in identifiers (email, phone or username; email may be missing):
 
 Breaking changes:
@@ -74,6 +124,20 @@ Frontend and server entry points (SDK spec "Frontend and server split"):
   `DiscoveryDocument.parse(_:)` and `namesOnlyTrustedHosts(trusting:allowedHosts:)` are public;
   `verify`'s `jwksURLs` and `issuer` are now optional (default from the document, else the
   built-ins).
+
+Passkeys in iPhone, iPad and Mac apps:
+
+- `PasskeyChallenge.registrationRequest()` and `assertionRequest()` build the
+  `ASAuthorizationPlatformPublicKeyCredentialProvider` requests from the server's options
+  (domain, challenge, user, allowed and excluded credentials, user verification), and
+  `PasskeyCredential.from(_:)` turns the registration or assertion into the credential JSON the
+  `finish…` calls take (`PasskeyCredential.registration(…)` / `assertion(…)` from raw values).
+  These are under `#if canImport(AuthenticationServices)`.
+- `PasskeyChallenge.publicKey` and `requestJson`: the inner `publicKey` options, plus
+  `relyingPartyID`, `challengeData`, `userID`, `userName`, `allowedCredentialIDs`,
+  `excludedCredentialIDs` and `userVerification`.
+- README: how to allow the app (`passkeys.apple_apps`, apple-app-site-association,
+  `webcredentials:<rp_id>`).
 
 SDK contract 0.11, client additions:
 
