@@ -22,13 +22,20 @@ let package = Package(
         // All-in-one frontend, as in earlier versions: the core and every feature
         // (`FoxLoginClient`, `handleRedirect`).
         .library(name: "FoxLogin", targets: ["FoxLogin"]),
-        // Server side only (Vapor, Hummingbird, ...): session-token verification.
+        // SwiftUI: FoxAuthModel, .foxLogin(_:), SignedIn / SignedOut. Not built unless imported.
+        .library(name: "FoxLoginSwiftUI", targets: ["FoxLoginSwiftUI"]),
+        // Server side only (Vapor, Hummingbird, ...): session-token verification and
+        // FoxRequestAuth (a request's token, for any framework).
         .library(name: "FoxLoginServer", targets: ["FoxLoginServer"]),
+        // Vapor 4 middleware. Vapor is fetched and built only for apps that use this product.
+        .library(name: "FoxLoginVapor", targets: ["FoxLoginVapor"]),
     ],
     dependencies: [
         // SHA-256 for PKCE and Ed25519 for token verification: CryptoKit's API on Apple
         // platforms and on Linux.
         .package(url: "https://github.com/apple/swift-crypto.git", "1.0.0" ..< "6.0.0"),
+        // Only for the FoxLoginVapor product.
+        .package(url: "https://github.com/vapor/vapor.git", from: "4.100.0"),
     ],
     targets: [
         // The frontend core: no swift-crypto (FoxLoginHosted and FoxLoginSocial need SHA-256).
@@ -59,6 +66,13 @@ let package = Package(
             name: "FoxLoginServer",
             dependencies: ["FoxLoginFrontend", "CFoxMLDSA", .product(name: "Crypto", package: "swift-crypto")]
         ),
+        // SwiftUI helpers; the views compile only where SwiftUI exists (the snapshot type
+        // everywhere).
+        .target(name: "FoxLoginSwiftUI", dependencies: ["FoxLoginFrontend"]),
+        .target(
+            name: "FoxLoginVapor",
+            dependencies: ["FoxLoginFrontend", "FoxLoginServer", .product(name: "Vapor", package: "vapor")]
+        ),
         .testTarget(
             name: "FoxLoginTests",
             dependencies: ["FoxLogin", "FoxLoginFrontend", "FoxLoginServer", "CFoxMLDSA", .product(name: "Crypto", package: "swift-crypto")],
@@ -68,6 +82,18 @@ let package = Package(
         .testTarget(
             name: "FoxLoginSplitTests",
             dependencies: ["FoxLoginFrontend", "FoxLoginSocial", "FoxLoginMagicLink", "FoxLoginPasskeys"]
+        ),
+        .testTarget(
+            name: "FoxLoginSwiftUITests",
+            dependencies: ["FoxLoginFrontend", "FoxLoginSwiftUI"]
+        ),
+        .testTarget(
+            name: "FoxLoginVaporTests",
+            dependencies: [
+                "FoxLoginFrontend", "FoxLoginServer", "FoxLoginVapor",
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "XCTVapor", package: "vapor"),
+            ]
         ),
     ]
 )

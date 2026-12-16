@@ -83,6 +83,20 @@ Identifier changes need a strong factor, no code to the old value:
   `FoxLoginError.isIdentifierChange2faRequired`; `details`: `field`, `factors`, `steps`).
   `identifier_change_required` stays the Management API code (owner / admin, no 2FA).
 
+Framework integrations, each a separate product (an app that does not import it does not build
+it):
+
+- `FoxLoginSwiftUI`: `.foxLogin(_:)` / `.foxLogin(model:)`, `FoxAuthModel` (`ObservableObject`:
+  `status`, `user`, `isLoaded`, `isSignedIn`, `getToken()`, `signOut()`), `SignedIn` /
+  `SignedOut` views, `FoxAuthSnapshot` / `FoxAuthStatus`. The views compile where SwiftUI exists.
+- `FoxLoginVapor`: `FoxAuthMiddleware` (required or `optional:`), `FoxRoleMiddleware`,
+  `req.foxUser()` / `req.foxUserIfSignedIn`, `FoxAuthError`. Vapor is a package dependency used
+  only by this product.
+- `FoxLoginServer`: `FoxRequestAuth` (a request's token from `Authorization: Bearer`, else the
+  `foxlogin_token` cookie, verified; `401 signed_out`, `503` when the key set cannot be read),
+  `FoxSessionClaims.hasRole(_:)` (`roles` / `role` label), `foxLoginDefaultCookie`.
+
+
 Flexible sign-in identifiers (email, phone or username; email may be missing):
 
 Breaking changes:
