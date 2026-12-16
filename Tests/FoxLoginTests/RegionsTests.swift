@@ -197,9 +197,10 @@ final class RegionsTests: XCTestCase {
         }
     }
 
-    func testUserIDRegionWithDigitsIsReadLikeTwoLetterOnes() async throws {
+    func testServerNumberAfterTheRegionIsReadAsTheRegion() async throws {
         for (id, host) in [
-            ("usr_eu1_8f2c91a7", "https://eu1.auth.foxlogin.app"),
+            ("usr_eu1_8f2c91a7", "https://eu.auth.foxlogin.app"),
+            ("usr_tr12_8f2c91a7", "https://tr.auth.foxlogin.app"),
             ("usr_eu_8f2c91a7", "https://eu.auth.foxlogin.app"),
             ("usr_tr_8f2c91a7", "https://tr.auth.foxlogin.app"),
         ] {
@@ -208,9 +209,10 @@ final class RegionsTests: XCTestCase {
             let accountHost = await fox.accountHost()
             XCTAssertEqual(accountHost, host, id)
         }
-        XCTAssertEqual(try regionFromPublishableKey("pk_live_eu1_abc"), "eu1")
-        XCTAssertEqual(try FoxLoginClient(publishableKey: "pk_live_eu1_x").baseURL.absoluteString, "https://eu1.auth.foxlogin.app")
+        XCTAssertEqual(try regionFromPublishableKey("pk_live_eu1_abc"), "eu")
+        XCTAssertEqual(try FoxLoginClient(publishableKey: "pk_live_eu1_x").baseURL.absoluteString, "https://eu.auth.foxlogin.app")
         XCTAssertThrowsError(try regionFromPublishableKey("pk_live_1x_abc"))
+        XCTAssertThrowsError(try regionFromPublishableKey("pk_live_e1u_abc"))
     }
 
     func testEUAccountWithBaseURLOverrideStaysOnThatHost() async throws {

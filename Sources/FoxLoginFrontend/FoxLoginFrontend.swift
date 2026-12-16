@@ -424,7 +424,7 @@ public actor FoxLoginFrontend {
             ?? ""
     }
 
-    /// `pk_live_eu_…` with prefix `pk_live_` → `EU` (`usr_eu1_…` with `usr_` → `EU1`); `nil`
+    /// `pk_live_eu_…` with prefix `pk_live_` → `EU` (`usr_eu1_…` with `usr_` → `EU` too); `nil`
     /// when it does not match.
     private nonisolated static func twoLetterRegion(after prefix: String, in value: String) -> String? {
         regionCode(after: prefix, in: value)?.uppercased()
