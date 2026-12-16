@@ -58,6 +58,11 @@ final class MockTransport: FoxLoginTransport, @unchecked Sendable {
         for (key, value) in request.allHTTPHeaderFields ?? [:] {
             headerFields[key.lowercased()] = value
         }
+        // The discovery document: answered 404 (the client then uses its
+        // built-in hosts and paths) and not recorded, unless a test routes it.
+        if path == "/.well-known/foxlogin-configuration" && routes[path] == nil {
+            return try Self.makeResponse(url: request.url!, status: 404, body: ["error": ["code": "not_found", "message": "nope"]], headers: [:])
+        }
         await recorder.record(RecordedCall(host: host, method: method, path: path, headers: headerFields, bodyJSON: bodyJSON))
 
         guard let route = routes[path] else {

@@ -1,0 +1,42 @@
+name: release
+# Swift packages are published by their git tags (SwiftPM reads them from GitHub). A merge to
+# main releases the version in Sources/FoxLoginFrontend/Version.swift when it has no tag yet:
+# creates the tag v<version> and a GitHub Release with the CHANGELOG.md section as notes.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^public let foxLoginVersion = "\([^"]*\)".*/\1/p' Sources/FoxLoginFrontend/Version.swift)
+          [ -n "$version" ] || { echo "No foxLoginVersion in Sources/FoxLoginFrontend/Version.swift"; exit 1; }
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists: nothing to release."
+            exit 0
+          fi
+          # Notes: the CHANGELOG.md section "## <version> …" up to the next "## " heading.
+          awk -v v="$version" '
+            /^## / { if (found) exit; if ($2 == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          [ -s release-notes.md ] || echo "Release $version" > release-notes.md
+          prerelease=""
+          case "$version" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$version" \
+            --notes-file release-notes.md $prerelease
+          echo "Released $tag."

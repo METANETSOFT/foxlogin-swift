@@ -178,7 +178,7 @@ final class FoxLoginClientTests: XCTestCase {
         let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
 
         let result = try await fox.signIn(email: "a@b.com", password: "pw")
-        guard case .mfaRequired(let mfaToken) = result else { return XCTFail("expected mfaRequired") }
+        guard case .mfaRequired(let mfaToken, _) = result else { return XCTFail("expected mfaRequired") }
         XCTAssertEqual(mfaToken, "mfa_abc")
 
         let state = await fox.state
