@@ -9,7 +9,7 @@ observable auth state, built on async/await.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "0.12.0")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "1.12.0")
 ```
 
 Add `"FoxLogin"` to your app target's dependencies; on a server, add
