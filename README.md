@@ -9,11 +9,10 @@ observable auth state, built on async/await.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", exact: "0.11.0-beta.1")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "0.12.0")
 ```
 
-`from:` does not pick pre-releases, so name the beta exactly (or use `from: "0.9.0"` for the last
-stable release). Add `"FoxLogin"` to your app target's dependencies; on a server, add
+Add `"FoxLogin"` to your app target's dependencies; on a server, add
 `"FoxLoginServer"` for token verification (see below). The package depends on
 [swift-crypto](https://github.com/apple/swift-crypto) (SHA-256 for PKCE, Ed25519 for token
 verification).

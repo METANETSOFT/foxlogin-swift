@@ -197,6 +197,22 @@ final class RegionsTests: XCTestCase {
         }
     }
 
+    func testUserIDRegionWithDigitsIsReadLikeTwoLetterOnes() async throws {
+        for (id, host) in [
+            ("usr_eu1_8f2c91a7", "https://eu1.auth.foxlogin.app"),
+            ("usr_eu_8f2c91a7", "https://eu.auth.foxlogin.app"),
+            ("usr_tr_8f2c91a7", "https://tr.auth.foxlogin.app"),
+        ] {
+            let storage = try await storedSession(user: trUserJSON(region: "", id: id), accessToken: "opaque")
+            let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: storage, transport: TwoRegionTransport())
+            let accountHost = await fox.accountHost()
+            XCTAssertEqual(accountHost, host, id)
+        }
+        XCTAssertEqual(try regionFromPublishableKey("pk_live_eu1_abc"), "eu1")
+        XCTAssertEqual(try FoxLoginClient(publishableKey: "pk_live_eu1_x").baseURL.absoluteString, "https://eu1.auth.foxlogin.app")
+        XCTAssertThrowsError(try regionFromPublishableKey("pk_live_1x_abc"))
+    }
+
     func testEUAccountWithBaseURLOverrideStaysOnThatHost() async throws {
         let transport = TwoRegionTransport()
         let storage = try await storedSession(user: trUserJSON(region: "EU", id: "usr_eu_1"))

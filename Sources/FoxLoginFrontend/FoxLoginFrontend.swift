@@ -424,16 +424,10 @@ public actor FoxLoginFrontend {
             ?? ""
     }
 
-    /// `pk_live_eu_…` with prefix `pk_live_` → `EU`; `nil` when it does not match.
+    /// `pk_live_eu_…` with prefix `pk_live_` → `EU` (`usr_eu1_…` with `usr_` → `EU1`); `nil`
+    /// when it does not match.
     private nonisolated static func twoLetterRegion(after prefix: String, in value: String) -> String? {
-        guard value.hasPrefix(prefix) else { return nil }
-        let rest = value.dropFirst(prefix.count)
-        guard rest.count > 3 else { return nil }
-        let region = rest.prefix(2)
-        let separator = rest.index(rest.startIndex, offsetBy: 2)
-        guard rest[separator] == "_",
-              region.allSatisfy({ $0.isASCII && $0.isLowercase && $0.isLetter }) else { return nil }
-        return region.uppercased()
+        regionCode(after: prefix, in: value)?.uppercased()
     }
 
     /// The region the signed-in account lives in: the user's `region`, else
@@ -1161,15 +1155,8 @@ public actor FoxLoginFrontend {
     /// The host a `prt_<region>_…` or `fit_<region>_…` token belongs to
     /// (the entry host for other tokens).
     package func hostOfToken(_ token: String, prefix: String) async -> String {
-        let head = prefix + "_"
-        guard token.hasPrefix(head) else { return entryHost }
-        let rest = token.dropFirst(head.count)
-        guard rest.count > 3 else { return entryHost }
-        let region = rest.prefix(2)
-        let separator = rest.index(rest.startIndex, offsetBy: 2)
-        guard rest[separator] == "_",
-              region.allSatisfy({ $0.isASCII && $0.isLowercase && $0.isLetter }) else { return entryHost }
-        return await hostOf(String(region))
+        guard let region = regionCode(after: prefix + "_", in: token) else { return entryHost }
+        return await hostOf(region)
     }
 
     /// The host a `409 wrong_region` answer names, or `nil` for any other error.
