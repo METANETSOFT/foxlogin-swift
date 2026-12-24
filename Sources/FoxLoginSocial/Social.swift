@@ -25,7 +25,8 @@ public enum GoogleRedirect: Sendable, Equatable {
     /// `fox_error`, e.g. `access_denied`: the sign-in did not finish.
     case error(String, state: String?)
     /// `fox_magic`: the token of an emailed sign-in link, and `fox_region`.
-    /// Pass both to `signInWithMagicLink(token:region:)`.
+    /// Pass both to `signInWithMagicLink(token:region:)` of the client that
+    /// asked for the link.
     case magicLink(token: String, region: String?)
     /// `fox_status=email_code_required` with `fox_ticket` and `fox_region`:
     /// the provider did not verify the email. Send a code to it with
