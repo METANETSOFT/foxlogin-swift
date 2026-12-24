@@ -62,6 +62,13 @@ public enum FoxLoginErrorCode {
     /// 410: a link (magic link, reset, verification, invitation, dispute)
     /// points at a value the account no longer has.
     public static let linkStale = "link_stale"
+    /// 400: the sign-in link was opened where it was not asked for. Nobody is
+    /// signed in and the link stays usable: open it in the app or browser
+    /// that asked, or enter the code from the same email there.
+    public static let linkOtherBrowser = "link_other_browser"
+    /// Status 0, nothing was sent: this client has no live sign-in-link
+    /// verifier. It did not ask for a link, or asked more than 15 minutes ago.
+    public static let magicLinkNotStarted = "magic_link_not_started"
     /// 403: the token belongs to a sign-in that still has requirements
     /// (`details["requirements"]`); see `completeRequirements()`.
     public static let requirementsPending = "requirements_pending"

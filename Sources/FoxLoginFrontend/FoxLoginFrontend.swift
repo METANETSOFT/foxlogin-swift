@@ -71,6 +71,9 @@ public actor FoxLoginFrontend {
     /// A sign-in that answered `status: "requirements"`: the restricted
     /// token and the host that issued it. Not a session.
     private var pendingRequirements: (token: String, host: String)?
+    /// The write of the magic-link verifier in progress (`FoxLoginMagicLink`):
+    /// links asked for at the same time share it.
+    package var magicLinkStart: Task<String, Error>?
 
     /// Creates a client for the application behind `publishableKey`.
     ///
@@ -1133,6 +1136,21 @@ public actor FoxLoginFrontend {
         pendingRequirements = nil
         try? await storage.remove(storageKey)
         if had { emit() }
+    }
+
+    /// What `FoxLoginMagicLink` keeps next to the session: the PKCE verifier
+    /// of the links this client asked for. Never logged.
+    package func storedMagicLink() async throws -> String? {
+        try await storage.get(storageKey + ":magic")
+    }
+
+    /// Writes it; `nil` removes it.
+    package func storeMagicLink(_ value: String?) async throws {
+        if let value {
+            try await storage.set(storageKey + ":magic", value: value)
+        } else {
+            try await storage.remove(storageKey + ":magic")
+        }
     }
 
     private static func nowMillis() -> Int64 {

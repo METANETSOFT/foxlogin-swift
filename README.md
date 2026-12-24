@@ -9,7 +9,7 @@ observable auth state, built on async/await.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "1.12.0")
+.package(url: "https://github.com/METANETSOFT/foxlogin-swift.git", from: "1.12.1")
 ```
 
 Add `"FoxLogin"` to your app target's dependencies; on a server, add
@@ -35,12 +35,13 @@ The package has a frontend side and a server side, and the import says which one
 
 Each frontend feature is its own SwiftPM product with extension methods on `FoxLoginFrontend`.
 Add only the products you use to the app target: a feature you do not import is not compiled
-into the app (nor is swift-crypto, which only `FoxLoginHosted` needs on the frontend).
+into the app (nor is swift-crypto, which only `FoxLoginHosted`, `FoxLoginMagicLink` and
+`FoxLoginSocial` need on the frontend).
 
 | Product / import | Methods |
 | --- | --- |
 | `FoxLoginSocial` | `googleSignInURL`, `oauthSignInURL` (Google, Microsoft, GitHub, Apple), `exchangeGoogleCode`, `completeGoogleSignUp`, `handleSocialRedirect`, `parseGoogleRedirect`, `signInWithIdToken`, `startSocialEmailCode`, `finishSocialEmailCode`, `listSocialAccounts`, `startSocialLink`, `finishSocialLink`, `linkSocialNative`, `unlinkSocialAccount` |
-| `FoxLoginMagicLink` | `sendMagicLink`, `signInWithMagicLink`, `handleMagicLinkRedirect` |
+| `FoxLoginMagicLink` | `sendMagicLink`, `signInWithMagicLink`, `signInWithMagicLinkCode`, `handleMagicLinkRedirect`, `createPkce` |
 | `FoxLoginPasskeys` | `startPasskeyRegistration`, `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa` |
 | `FoxLoginMfa` | `setupTotp`, `enableTotp`, `disableTotp`, `sendMfaSmsCode`, `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`, `stepUp` |
 | `FoxLoginSms` | `sendSmsCode`, `signInWithSms` |
@@ -406,12 +407,56 @@ _ = try await fox.confirmPasswordResetLink(token: token, password: "new-password
 
 ### Sign-in links
 
+`sendMagicLink` emails a sign-in link and a six-digit code. The link works once, for 15 minutes,
+and only where it was asked for: the SDK makes a PKCE verifier, sends its challenge with the
+request and the verifier with the sign-in.
+
+**In an app: one client.** The client keeps the verifier in its session storage. Give it a storage
+that lasts, such as `KeychainSessionStorage`, so an app that was closed in the meantime still finds
+it; the default keeps everything in memory.
+
 ```swift
+let fox = try FoxLoginClient(publishableKey: "pk_live_eu_...", storage: KeychainSessionStorage())
+
 try await fox.sendMagicLink(email: "a@b.com", redirectURI: "myapp://auth") // "link_sent", always
-// The email opens myapp://auth?fox_magic=…&fox_region=…; pass that URL to handleRedirect.
+// The email opens myapp://auth?fox_magic=…&fox_region=…; pass that URL to the same client:
+let result = try await fox.handleRedirect(url)
 ```
 
-`signInWithMagicLink(token:region:)` does the same by hand. Sign-in links carry no `state`.
+`signInWithMagicLink(token:region:)` does the same by hand. Asking again keeps the verifier, so an
+earlier link still works.
+
+**On a web backend: keep the verifier yourself.** One client instance must not be shared by several
+visitors with the stored verifier: they would all use the same one. Make a pair per visitor, keep
+the verifier in that visitor's own server-side session, and use a client per request (a client also
+holds the session of whoever signs in):
+
+```swift
+let pkce = FoxLoginClient.createPkce()
+visitor["magic_verifier"] = pkce.verifier // the visitor's own server-side session
+try await fox.sendMagicLink(email: "a@b.com", redirectURI: "https://your.app/auth/callback",
+                            codeChallenge: pkce.challenge)
+
+// On https://your.app/auth/callback, with the verifier from that session:
+let result = try await fox.handleMagicLinkRedirect(url, codeVerifier: verifier)
+```
+
+These forms store nothing. `signInWithMagicLink` and `signInWithMagicLinkCode` take `codeVerifier:`
+too.
+
+**The email was opened on another device.** The person types the six-digit code from the email
+where they asked for the link:
+
+```swift
+let result = try await fox.signInWithMagicLinkCode(email: "a@b.com", code: "123456")
+```
+
+`magic_link_not_started` (status 0, nothing is sent) means this client did not ask for a link, or
+asked more than 15 minutes ago: send a new one. A wrong code is `invalid_code`.
+
+**The link was opened somewhere else.** `handleRedirect` then throws `link_other_browser` (400).
+Nobody is signed in and the link stays usable: tell the person to open it where they asked for it,
+or to enter the code there. Both codes are in `FoxLoginErrorCode`.
 
 ### Social sign-in and the redirect handler
 

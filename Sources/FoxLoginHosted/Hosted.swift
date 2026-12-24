@@ -1,26 +1,13 @@
 import Foundation
-import Crypto
 import FoxLoginFrontend
+@_exported import FoxLoginPkce
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
 
 // Hosted pages (the sign-in pages Fox Login serves) with PKCE: product `FoxLoginHosted`.
-// Linked only when imported; it is the only frontend part that needs swift-crypto (SHA-256).
-
-/// A PKCE pair for the hosted pages: put `challenge` in the URL, keep
-/// `verifier` secret until `exchangeHostedCode`.
-public struct Pkce: Sendable, Equatable, CustomStringConvertible {
-    public let verifier: String
-    public let challenge: String
-
-    public init(verifier: String, challenge: String) {
-        self.verifier = verifier
-        self.challenge = challenge
-    }
-
-    public var description: String { "Pkce(challenge: \(challenge))" }
-}
+// Linked only when imported. `Pkce` and `createPkce()` come from the target `FoxLoginPkce`, which
+// `FoxLoginMagicLink` uses too.
 
 /// The hosted pages `hostedSignInURL(…)` can open.
 public let hostedPages = ["sign-in", "sign-up", "reset-password"]
@@ -37,23 +24,6 @@ struct HostedTokenRequest: Encodable {
 }
 
 extension FoxLoginFrontend {
-    /// A fresh PKCE pair (S256): 32 random bytes as the base64url verifier,
-    /// its SHA-256 as the challenge.
-    public nonisolated static func createPkce() -> Pkce {
-        var generator = SystemRandomNumberGenerator()
-        let bytes = (0..<32).map { _ in UInt8.random(in: UInt8.min...UInt8.max, using: &generator) }
-        let verifier = base64URL(Data(bytes))
-        let challenge = base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-        return Pkce(verifier: verifier, challenge: challenge)
-    }
-
-    private nonisolated static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
     /// The URL of a hosted page (the sign-in pages Fox Login serves for the
     /// application): `page` is `sign-in`, `sign-up` or `reset-password`.
     /// `state` is a random value you keep and compare on return;

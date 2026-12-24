@@ -38,14 +38,16 @@ let package = Package(
         .package(url: "https://github.com/vapor/vapor.git", from: "4.100.0"),
     ],
     targets: [
-        // The frontend core: no swift-crypto (FoxLoginHosted and FoxLoginSocial need SHA-256).
+        // The frontend core: no swift-crypto (FoxLoginPkce and FoxLoginSocial need SHA-256).
         .target(name: "FoxLoginFrontend"),
+        // Pkce and createPkce(), exported by FoxLoginHosted and FoxLoginMagicLink. No product.
+        .target(name: "FoxLoginPkce", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
         .target(name: "FoxLoginSocial", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
-        .target(name: "FoxLoginMagicLink", dependencies: ["FoxLoginFrontend"]),
+        .target(name: "FoxLoginMagicLink", dependencies: ["FoxLoginFrontend", "FoxLoginPkce"]),
         .target(name: "FoxLoginPasskeys", dependencies: ["FoxLoginFrontend"]),
         .target(name: "FoxLoginMfa", dependencies: ["FoxLoginFrontend"]),
         .target(name: "FoxLoginSms", dependencies: ["FoxLoginFrontend"]),
-        .target(name: "FoxLoginHosted", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
+        .target(name: "FoxLoginHosted", dependencies: ["FoxLoginFrontend", "FoxLoginPkce"]),
         .target(name: "FoxLoginInvitations", dependencies: ["FoxLoginFrontend"]),
         .target(
             name: "FoxLogin",

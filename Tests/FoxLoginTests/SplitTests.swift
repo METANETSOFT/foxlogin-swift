@@ -11,7 +11,7 @@ final class AllInOneSplitTests: XCTestCase {
         // One method of each feature product, reachable through `import FoxLogin`.
         _ = try fox.oauthSignInURL(provider: "github", redirectURI: "myapp://auth")              // FoxLoginSocial
         _ = try fox.hostedSignInURL(redirectURI: "myapp://auth", state: "s", codeChallenge: "c") // FoxLoginHosted
-        _ = FoxLoginClient.createPkce()                                                          // FoxLoginHosted
+        _ = FoxLoginClient.createPkce()                                                          // FoxLoginHosted, FoxLoginMagicLink
         let passkeys: () async throws -> [Passkey] = { try await fox.listPasskeys() }            // FoxLoginPasskeys
         let totp: () async throws -> TotpSetup = { try await fox.setupTotp() }                    // FoxLoginMfa
         let sms: () async throws -> Void = { try await fox.sendSmsCode(phone: "+905321234567") }  // FoxLoginSms
@@ -45,6 +45,26 @@ final class AllInOneSplitTests: XCTestCase {
         // The single-kind handlers stay available next to it.
         let ignored = try await fox.handleSocialRedirect(URL(string: "myapp://auth?fox_magic=mlt_2")!)
         XCTAssertNil(ignored)
+    }
+
+    func testHandleRedirectSendsTheVerifierOfTheLinkThisClientAskedFor() async throws {
+        let transport = MockTransport(routes: [
+            "/v1/client/locate": .response(status: 200, body: ["region": "EU", "host": "https://eu.auth.foxlogin.app"]),
+            "/v1/client/sign_in/magic_link": .response(status: 202, body: ["status": "link_sent"]),
+            "/v1/client/sign_in/magic_link/verify": .response(status: 200, body: ["status": "mfa_required", "mfa_token": "mfa_1"]),
+        ])
+        let storage = MemorySessionStorage()
+        let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: storage, transport: transport)
+        try await fox.sendMagicLink(email: "a@b.com", redirectURI: "myapp://auth")
+        let result = try await fox.handleRedirect(URL(string: "myapp://auth?fox_magic=mlt_1&fox_region=eu")!, expectedState: "s")
+        XCTAssertEqual(result, .completed(.mfaRequired(mfaToken: "mfa_1")))
+
+        let calls = await transport.recorder.calls
+        let challenge = calls.first { $0.path == "/v1/client/sign_in/magic_link" }?.bodyJSON["code_challenge"] as? String
+        let verifier = try XCTUnwrap(calls.first { $0.path == "/v1/client/sign_in/magic_link/verify" }?.bodyJSON["code_verifier"] as? String)
+        XCTAssertEqual(challenge, FoxLoginClient.pkceChallenge(of: verifier))
+        let left = try await storage.get("foxlogin:pk_live_eu_x:magic")
+        XCTAssertNil(left)
     }
 
     func testTheServerProductVerifiesTokens() async throws {

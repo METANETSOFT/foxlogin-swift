@@ -282,7 +282,8 @@ final class V010Tests: XCTestCase {
             XCTAssertEqual(error.details["field"], "provider")
         }
 
-        // Sign-in links carry no state: expectedState is not checked for them.
+        // Sign-in links carry no state: expectedState is not checked for them. (The PKCE verifier
+        // binds a link to the client that asked for it; see MagicLinkTests.)
         let magic = try await fox.handleRedirect(URL(string: "myapp://auth?fox_magic=mlt_1&fox_region=tr")!, expectedState: "whatever")
         guard case .completed(.signedIn(let user))? = magic else { return XCTFail("expected completed") }
         XCTAssertEqual(user.region, "TR")
@@ -327,6 +328,7 @@ final class V010Tests: XCTestCase {
         let calls = await v10Calls(transport)
         XCTAssertEqual(calls.single?.host, trHost)
         XCTAssertEqual(calls.single?.bodyJSON["redirect_uri"] as? String, "myapp://auth")
+        XCTAssertEqual((calls.single?.bodyJSON["code_challenge"] as? String)?.count, 43)
     }
 
     func testSmsTwoFactorDuringSignInAndForTheSignedInUser() async throws {
