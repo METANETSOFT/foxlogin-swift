@@ -26,7 +26,10 @@ extension FoxLoginFrontend {
     /// "The sign-in did not finish (…)." (`retryable` is false for
     /// `access_denied` and `email_not_verified`). Returns `nil` when `url` is
     /// not a Fox Login return. `expectedState` is checked like in
-    /// `parseGoogleRedirect(_:expectedState:)`.
+    /// `parseGoogleRedirect(_:expectedState:)`. A sign-in link needs the
+    /// client that asked for it, or one with the same storage; elsewhere it
+    /// throws `link_other_browser` (`FoxLoginErrorCode.linkOtherBrowser`),
+    /// nobody is signed in and the link stays usable.
     ///
     /// `handleSocialRedirect` (`FoxLoginSocial`) and `handleMagicLinkRedirect`
     /// (`FoxLoginMagicLink`) each read one kind.

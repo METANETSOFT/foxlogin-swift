@@ -277,6 +277,7 @@ package actor Discovery {
         "client.sign_in.email_code": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/email_code", server: "region", also: []),
         "client.sign_in.email_code.verify": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/email_code/verify", server: "region", also: []),
         "client.sign_in.magic_link": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/magic_link", server: "region", also: []),
+        "client.sign_in.magic_link.code": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/magic_link/code", server: "region", also: []),
         "client.sign_in.magic_link.verify": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/magic_link/verify", server: "region", also: []),
         "client.sign_in.mfa": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/mfa", server: "region", also: []),
         "client.sign_in.mfa.passkey": DiscoveryOperation(method: "POST", path: "/v1/client/sign_in/mfa/passkey", server: "region", also: []),
