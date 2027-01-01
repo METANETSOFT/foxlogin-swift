@@ -33,11 +33,10 @@ extension FoxLoginFrontend {
     ///
     /// `handleSocialRedirect` (`FoxLoginSocial`) and `handleMagicLinkRedirect`
     /// (`FoxLoginMagicLink`) each read one kind.
-    public func handleRedirect(_ url: URL, expectedState: String? = nil) async throws -> RedirectResult? {
-        guard let redirect = try parseGoogleRedirect(url, expectedState: expectedState) else { return nil }
-        if case .magicLink(let token, let region) = redirect {
+    public func handleRedirect(_ url: URL, expectedState: String? = nil, codeVerifier: String? = nil) async throws -> RedirectResult? {
+        if case .magicLink(let token, let region)? = try parseGoogleRedirect(url) {
             return .completed(try await signInWithMagicLink(token: token, region: region))
         }
-        return try await finishSocialRedirect(redirect)
+        return try await handleSocialRedirect(url, expectedState: expectedState, codeVerifier: codeVerifier)
     }
 }

@@ -74,6 +74,11 @@ let claims = try await verifier.verify(token)   // FoxSessionClaims: sub, rgn, s
 `import FoxLogin` and `FoxLoginClient` keep working unchanged: `FoxLoginClient` is the same actor
 as `FoxLoginFrontend`, with every feature's methods. The rest of this README uses it.
 
+`state` and PKCE are mandatory. The SDK makes and keeps them in memory, which suits one user per
+client. To keep them yourself: `let pkce = FoxLoginFrontend.createPkce()`, pass `state` and
+`codeChallenge: pkce.challenge` to the URL, then `expectedState` and `codeVerifier: pkce.verifier`
+to `handleRedirect`.
+
 ## Quick start
 
 ```swift
