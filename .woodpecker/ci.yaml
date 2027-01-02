@@ -1,0 +1,14 @@
+# Runs on our own Woodpecker server instead of GitHub Actions.
+when:
+  - event: pull_request
+  - event: push
+    branch: [main, staging]
+  - event: manual
+# Linux only; the macOS job stays on GitHub Actions.
+
+steps:
+  - name: test
+    image: swift:6.4
+    commands:
+      - swift build
+      - swift test

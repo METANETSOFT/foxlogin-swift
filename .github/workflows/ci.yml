@@ -1,3 +1,4 @@
+# Linux runs on Woodpecker (.woodpecker/ci.yaml); only macOS needs GitHub.
 name: CI
 
 on:
@@ -8,14 +9,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    container: swift:6.4
-    steps:
-      - uses: actions/checkout@v4
-      - run: swift build
-      - run: swift test
-
   macos:
     runs-on: macos-latest
     steps:
