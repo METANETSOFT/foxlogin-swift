@@ -26,6 +26,17 @@ New:
   `FoxLoginErrorCode.magicLinkNotStarted` (`magic_link_not_started`): this client has no live
   verifier.
 
+## Unreleased
+
+**Security: social sign-in checks `state` and uses PKCE** (fox-operations#4043, #3966).
+
+- `googleSignInURL` / `oauthSignInURL` always send `state` and an S256 `code_challenge`. The SDK
+  makes them (or takes your `state`), keeps them 15 minutes in memory, and the redirect handlers
+  check `state` and send the verifier. `startSocialLink` keeps its `state` the same way.
+- **Behaviour change:** a provider return that cannot be checked throws `invalid_state`, also
+  after the app was restarted. To survive that, keep `state` and the verifier yourself
+  (`createPkce()`) and pass `codeChallenge`, then `expectedState` and `codeVerifier`.
+
 ## 1.12.0 — 16 December 2026
 
 First stable release. Same API as 0.12.0; from now on we follow semantic versioning (breaking

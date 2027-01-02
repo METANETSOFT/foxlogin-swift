@@ -42,7 +42,7 @@ let package = Package(
         .target(name: "FoxLoginFrontend"),
         // Pkce and createPkce(), exported by FoxLoginHosted and FoxLoginMagicLink. No product.
         .target(name: "FoxLoginPkce", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
-        .target(name: "FoxLoginSocial", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto")]),
+        .target(name: "FoxLoginSocial", dependencies: ["FoxLoginFrontend", .product(name: "Crypto", package: "swift-crypto"), "FoxLoginPkce"]),
         .target(name: "FoxLoginMagicLink", dependencies: ["FoxLoginFrontend", "FoxLoginPkce"]),
         .target(name: "FoxLoginPasskeys", dependencies: ["FoxLoginFrontend"]),
         .target(name: "FoxLoginMfa", dependencies: ["FoxLoginFrontend"]),

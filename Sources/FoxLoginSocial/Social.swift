@@ -1,6 +1,7 @@
 import Foundation
 import Crypto
 import FoxLoginFrontend
+import FoxLoginPkce
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -104,6 +105,11 @@ public let socialProviders = ["google", "microsoft", "github", "apple"]
 
 struct GoogleCodeRequest: Encodable {
     let code: String
+    let codeVerifier: String?
+    enum CodingKeys: String, CodingKey {
+        case code
+        case codeVerifier = "code_verifier"
+    }
 }
 
 struct TicketRequest: Encodable {
@@ -130,10 +136,11 @@ extension FoxLoginFrontend {
     /// the URL is the same in both modes. Read the return with
     /// `handleRedirect(_:expectedState:)` or
     /// `parseGoogleRedirect(_:expectedState:)`.
-    public nonisolated func googleSignInURL(redirectURI: String, state: String? = nil, country: String? = nil) -> URL {
-        // "google" is always a valid provider.
+    public nonisolated func googleSignInURL(redirectURI: String, state: String? = nil, country: String? = nil, codeChallenge: String? = nil) -> URL {
+        // "google" is always a valid provider, and a missing state is made here: with
+        // `codeChallenge` and no `state` the return cannot be checked and is refused.
         // swiftlint:disable:next force_try
-        try! oauthSignInURL(provider: "google", redirectURI: redirectURI, state: state, country: country)
+        try! oauthSignInURL(provider: "google", redirectURI: redirectURI, state: (state?.isEmpty ?? true) && codeChallenge != nil ? Self.createPkce().verifier : state, country: country, codeChallenge: codeChallenge)
     }
 
     /// The URL that starts a social sign-in with `provider`: `google`,
@@ -141,7 +148,7 @@ extension FoxLoginFrontend {
     /// status 0, `details["field"]` `"provider"`). The return is read like
     /// Google's — `handleRedirect(_:expectedState:)` — and
     /// `exchangeGoogleCode` / `completeGoogleSignUp` work for every provider.
-    public nonisolated func oauthSignInURL(provider: String, redirectURI: String, state: String? = nil, country: String? = nil) throws -> URL {
+    public nonisolated func oauthSignInURL(provider: String, redirectURI: String, state: String? = nil, country: String? = nil, codeChallenge: String? = nil) throws -> URL {
         guard socialProviders.contains(provider) else {
             throw FoxLoginError(
                 status: 0,
@@ -150,11 +157,29 @@ extension FoxLoginFrontend {
                 details: ["field": "provider"]
             )
         }
+        // state and PKCE are mandatory. Without `codeChallenge` the SDK makes both (or uses your
+        // state), keeps them 15 minutes and reuses a live pair, so one URL per button stays valid.
+        var sentState = (state?.isEmpty ?? true) ? nil : state
+        var challenge = codeChallenge
+        if challenge == nil {
+            let kept = socialPending.live
+            let value = sentState ?? kept?.state ?? Self.createPkce().verifier
+            let pkce = Self.createPkce()
+            let verifier = kept?.verifier ?? pkce.verifier
+            socialPending.set(.init(state: value, verifier: verifier, at: Date()))
+            sentState = value
+            challenge = Self.pkceChallenge(of: verifier)
+        }
+        guard let sentState, let challenge else {
+            throw FoxLoginError(status: 0, code: "invalid_state", message: "Pass state together with codeChallenge.")
+        }
         var items = [
             ("publishable_key", publishableKey),
             ("redirect_uri", redirectURI),
+            ("state", sentState),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
         ]
-        if let state, !state.isEmpty { items.append(("state", state)) }
         if let country, !country.isEmpty { items.append(("country", country)) }
         let operation = provider == "google" ? "oauth.google.start" : "oauth.start"
         let path = (try? Discovery.fill(discovery.operation(operation)?.path ?? "/v1/oauth/{provider}/start", params: ["provider": provider]))
@@ -167,10 +192,13 @@ extension FoxLoginFrontend {
     /// was issued by the user's region, which may not be the entry one.
     /// Resolves to `.signedIn` or `.mfaRequired`, like `signIn`.
     @discardableResult
-    public func exchangeGoogleCode(_ code: String, region: String? = nil) async throws -> SignInResult {
+    public func exchangeGoogleCode(_ code: String, region: String? = nil, codeVerifier: String? = nil) async throws -> SignInResult {
+        let verifier = codeVerifier ?? socialPending.live?.verifier
         var host = await resolvedEntryHost()
         if let region, !region.isEmpty { host = await hostOf(region) }
-        return try await completeSignIn("client.oauth.token", body: GoogleCodeRequest(code: code), host: host)
+        let result = try await completeSignIn("client.oauth.token", body: GoogleCodeRequest(code: code, codeVerifier: verifier), host: host)
+        if codeVerifier == nil { socialPending.set(nil) }
+        return result
     }
 
     /// New Google user (`.countryRequired` / `.profileRequired`): creates
@@ -200,13 +228,23 @@ extension FoxLoginFrontend {
     /// that is `handleMagicLinkRedirect(_:)` of `FoxLoginMagicLink`, and
     /// `handleRedirect(_:expectedState:)` of `FoxLogin` reads both.
     /// `expectedState` is checked like in `parseGoogleRedirect(_:expectedState:)`.
-    public func handleSocialRedirect(_ url: URL, expectedState: String? = nil) async throws -> RedirectResult? {
-        guard let redirect = try parseGoogleRedirect(url, expectedState: expectedState) else { return nil }
-        return try await finishSocialRedirect(redirect)
+    public func handleSocialRedirect(_ url: URL, expectedState: String? = nil, codeVerifier: String? = nil) async throws -> RedirectResult? {
+        let expected = expectedState ?? socialPending.live?.state
+        guard let redirect = try parseGoogleRedirect(url, expectedState: expected) else { return nil }
+        // A provider's own error is reported as it is, and a ready account link needs the signed-in
+        // user who started it; nothing else passes without a state.
+        switch redirect {
+        case .magicLink, .error, .socialLinkReady:
+            break
+        default:
+            if expected == nil {
+                throw FoxLoginError(status: 400, code: "invalid_state", message: "The sign-in did not start in this app. Start again.")
+            }
+        }
+        return try await finishSocialRedirect(redirect, codeVerifier: codeVerifier)
     }
 
-    /// Finishes a parsed social return; `nil` for a sign-in link or an empty code.
-    package func finishSocialRedirect(_ redirect: GoogleRedirect) async throws -> RedirectResult? {
+    package func finishSocialRedirect(_ redirect: GoogleRedirect, codeVerifier: String? = nil) async throws -> RedirectResult? {
         switch redirect {
         case .magicLink:
             return nil
@@ -227,7 +265,7 @@ extension FoxLoginFrontend {
             return .socialLinkReady(ticket: ticket, region: region)
         case .code(let code, _, let region):
             if code.isEmpty { return nil }
-            let result = try await exchangeGoogleCode(code, region: region)
+            let result = try await exchangeGoogleCode(code, region: region, codeVerifier: codeVerifier)
             return .completed(result)
         }
     }
@@ -538,9 +576,14 @@ extension FoxLoginFrontend {
                 details: ["field": "provider"]
             )
         }
-        let body = try encode(SocialLinkStartRequest(redirectUri: redirectURI, state: (state?.isEmpty ?? true) ? nil : state))
+        // Kept so that the redirect handler accepts the return; a link has no verifier.
+        var sentState = state ?? ""
+        if sentState.isEmpty { sentState = Self.createPkce().verifier }
+        let body = try encode(SocialLinkStartRequest(redirectUri: redirectURI, state: sentState))
         let data = try await authed("client.social_accounts.start", params: ["provider": provider], body: body)
-        return try decoder.decode(SocialLinkStart.self, from: data)
+        let start = try decoder.decode(SocialLinkStart.self, from: data)
+        socialPending.set(.init(state: sentState, verifier: nil, at: Date()))
+        return start
     }
 
     /// Finishes `.socialLinkReady` (`POST /v1/client/social_accounts/finish`)

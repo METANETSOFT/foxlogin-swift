@@ -40,6 +40,7 @@ import FoundationNetworking
 /// without extra locking. Concurrent `getToken()` callers share a single
 /// in-flight refresh.
 public actor FoxLoginFrontend {
+    package nonisolated let socialPending = SocialPendingBox()
     /// The resolved entry host, e.g. `https://eu.auth.foxlogin.app`.
     public nonisolated let baseURL: URL
 

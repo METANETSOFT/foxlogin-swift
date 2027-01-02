@@ -30,7 +30,7 @@ final class SocialAccountsTests: XCTestCase {
         XCTAssertEqual(noRegion, .socialLinkReady(ticket: "fxc_3", region: nil, state: nil))
 
         let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", transport: MockTransport(routes: [:]))
-        let handled = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=email_code_required&fox_ticket=fxc_1&fox_region=tr")!)
+        let handled = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=email_code_required&fox_ticket=fxc_1&fox_region=tr&state=s1")!, expectedState: "s1")
         XCTAssertEqual(handled, .emailCodeRequired(ticket: "fxc_1", region: "tr"))
         let handledLink = try await fox.handleSocialRedirect(URL(string: "myapp://auth?fox_status=social_link_ready&fox_ticket=fxc_2&fox_region=eu")!)
         XCTAssertEqual(handledLink, .socialLinkReady(ticket: "fxc_2", region: "eu"))
@@ -187,7 +187,7 @@ final class SocialAccountsTests: XCTestCase {
             }
         }
         let start = await transport.recorder.calls.filter { $0.path == "/v1/client/social_accounts/google/start" }
-        XCTAssertNil(start.first?.bodyJSON["state"])
+        XCTAssertNotNil(start.first?.bodyJSON["state"])
     }
 
     func testAppleNativeOnlyIsRead() throws {

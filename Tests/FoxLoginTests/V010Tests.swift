@@ -291,9 +291,9 @@ final class V010Tests: XCTestCase {
         let code = try await fox.handleRedirect(URL(string: "myapp://auth?fox_code=c1&fox_region=tr&state=s1")!, expectedState: "s1")
         XCTAssertEqual(code, .completed(.mfaRequired(mfaToken: "mfa_2")))
 
-        let profile = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=profile_required&fox_ticket=t1&fox_fields=username,phone")!)
+        let profile = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=profile_required&fox_ticket=t1&fox_fields=username,phone&state=s1")!, expectedState: "s1")
         XCTAssertEqual(profile, .profileRequired(ticket: "t1", fields: ["username", "phone"], country: nil))
-        let country = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=country_required&fox_ticket=t2")!)
+        let country = try await fox.handleRedirect(URL(string: "myapp://auth?fox_status=country_required&fox_ticket=t2&state=s1")!, expectedState: "s1")
         XCTAssertEqual(country, .countryRequired(ticket: "t2"))
         let none = try await fox.handleRedirect(URL(string: "myapp://auth?x=1")!)
         XCTAssertNil(none)

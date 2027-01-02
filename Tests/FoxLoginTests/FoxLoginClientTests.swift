@@ -209,10 +209,10 @@ final class FoxLoginClientTests: XCTestCase {
         let fox = try FoxLoginClient(publishableKey: "pk_live_eu_x", storage: MemorySessionStorage(), transport: transport)
 
         XCTAssertEqual(
-            fox.googleSignInURL(redirectURI: "myapp://auth", state: "s1", country: "TR").absoluteString,
-            "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=myapp%3A%2F%2Fauth&state=s1&country=TR"
+            fox.googleSignInURL(redirectURI: "myapp://auth", state: "s1", country: "TR", codeChallenge: "c1").absoluteString,
+            "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=myapp%3A%2F%2Fauth&state=s1&code_challenge=c1&code_challenge_method=S256&country=TR"
         )
-        XCTAssertFalse(fox.googleSignInURL(redirectURI: "myapp://auth").absoluteString.contains("state="))
+        XCTAssertTrue(fox.googleSignInURL(redirectURI: "myapp://auth").absoluteString.contains("code_challenge_method=S256"))
 
         XCTAssertNil(try parseGoogleRedirect(URL(string: "myapp://auth")!))
         XCTAssertThrowsError(try parseGoogleRedirect(URL(string: "myapp://auth?fox_code=fx1&state=other")!, expectedState: "s1")) { error in
